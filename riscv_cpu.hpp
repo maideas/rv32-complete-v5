@@ -1,5 +1,5 @@
 /*******************************************************************************
- * RISC-V RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond CPU Model
+ * RISC-V RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond_Zcb_Zcmp_Zcmt CPU Model
  * 
  * Top-level CPU model integrating:
  *   - RV32I Base Integer Instruction Set (incl. MRET / SRET / SFENCE.VMA / WFI)
@@ -12,6 +12,11 @@
  *   - Zifencei (FENCE.I)
  *   - Zba / Zbb / Zbs (Bit-Manipulation)
  *   - Zicond   (Conditional Zero)
+ *   - Zcb      (Additional Compressed Instructions; C.MUL gated on M,
+ *        C.SEXT.B/C.ZEXT.H/C.SEXT.H gated on Zbb)
+ *   - Zcmp     (Compressed Prologues/Epilogues: push/pop/popret(z), mvsa01,
+ *        mva01s)
+ *   - Zcmt     (Compressed Table Jumps: cm.jt/cm.jalt + jvt CSR)
  * 
  * Machine-mode hart with optional Supervisor and User modes
  * (CPUConfig::enable_s_mode / enable_u_mode):
@@ -50,6 +55,9 @@
 #include "riscv_zbb.hpp"
 #include "riscv_zbs.hpp"
 #include "riscv_zicond.hpp"
+#include "riscv_zcb.hpp"
+#include "riscv_zcmp.hpp"
+#include "riscv_zcmt.hpp"
 
 namespace riscv {
 
@@ -68,6 +76,9 @@ struct CPUConfig {
     bool enable_zbb = true;           // Basic bitmanip
     bool enable_zbs = true;           // Single-bit bitmanip
     bool enable_zicond = true;        // Conditional zero
+    bool enable_zcb = true;           // Additional compressed (requires C)
+    bool enable_zcmp = true;          // Compressed prologue/epilogue (requires C)
+    bool enable_zcmt = true;          // Compressed table jump + jvt CSR (requires C)
     bool enable_s_mode = false;       // Supervisor mode
     bool enable_u_mode = false;       // User mode
     bool allow_misaligned_data = false; // false: misaligned data accesses trap
@@ -155,6 +166,15 @@ public:
     zicond::Decoder zicond_decoder;
     zicond::Executor zicond_executor;
     
+    zcb::Decoder zcb_decoder;
+    zcb::Executor zcb_executor;
+    
+    zcmp::Decoder zcmp_decoder;
+    zcmp::Executor zcmp_executor;
+    
+    zcmt::Decoder zcmt_decoder;
+    zcmt::Executor zcmt_executor;
+    
     // ========================================================================
     // Constructor
     // ========================================================================
@@ -180,6 +200,7 @@ public:
         csrs.set_s_mode(config.enable_s_mode);
         csrs.set_u_mode(config.enable_u_mode);
         csrs.set_f_extension(config.enable_f_extension);
+        csrs.set_zcmt(config.enable_zcmt);
         csrs.set_mepc_mask(config.enable_c_extension ? ~1u : ~3u);
         csrs.reset();
         csrs.write(zicsr::csr_addr::MTVEC, config.mtvec_reset);
@@ -331,6 +352,24 @@ public:
                 fc_decoder.is_compressed_float(c_instr)) {
                 return fc_decoder.decode(c_instr).mnemonic();
             }
+            if (config.enable_zcb) {
+                // Deliberate re-sync of the prerequisite flags (also set
+                // in sync_executor_config()): disasm() can be called
+                // without ever stepping, so it must not rely on a prior
+                // step having synced the decoder.
+                zcb_decoder.m_ext_enabled = config.enable_m_extension;
+                zcb_decoder.zbb_ext_enabled = config.enable_zbb;
+                auto d = zcb_decoder.decode(c_instr);
+                if (d.type != zcb::InstrType::ILLEGAL) return d.mnemonic();
+            }
+            if (config.enable_zcmp) {
+                auto d = zcmp_decoder.decode(c_instr);
+                if (d.type != zcmp::InstrType::ILLEGAL) return d.mnemonic();
+            }
+            if (config.enable_zcmt) {
+                auto d = zcmt_decoder.decode(c_instr);
+                if (d.type != zcmt::InstrType::ILLEGAL) return d.mnemonic();
+            }
             return c_decoder.decode(c_instr).mnemonic();
         }
         
@@ -442,6 +481,10 @@ private:
         c_executor.allow_misaligned = config.allow_misaligned_data;
         f_executor.allow_misaligned = config.allow_misaligned_data;
         fc_executor.allow_misaligned = config.allow_misaligned_data;
+        zcb_decoder.m_ext_enabled = config.enable_m_extension;
+        zcb_decoder.zbb_ext_enabled = config.enable_zbb;
+        zcb_executor.allow_misaligned = config.allow_misaligned_data;
+        zcmp_executor.allow_misaligned = config.allow_misaligned_data;
     }
     
     // ========================================================================
@@ -460,6 +503,54 @@ private:
                                exec.error);
             }
             return;
+        }
+        
+        // Zcb / Zcmp / Zcmt occupy encodings that are reserved in the base
+        // C extension, so the checks are exact and order-independent. The
+        // Zcb decoder additionally gates C.MUL on M and the sign/zero
+        // extends on Zbb (flags synced in sync_executor_config()).
+        if (config.enable_zcb) {
+            auto decoded = zcb_decoder.decode(c_instr);
+            if (decoded.type != zcb::InstrType::ILLEGAL) {
+                result.mnemonic = decoded.mnemonic();
+                auto exec = zcb_executor.execute(decoded, regs, bus);
+                result.next_pc = pc + 2;
+                if (!exec.valid) {
+                    take_exception(result, exec.trap_cause, exec.trap_value,
+                                   exec.error);
+                }
+                return;
+            }
+        }
+        if (config.enable_zcmp) {
+            auto decoded = zcmp_decoder.decode(c_instr);
+            if (decoded.type != zcmp::InstrType::ILLEGAL) {
+                result.mnemonic = decoded.mnemonic();
+                auto exec = zcmp_executor.execute(decoded, regs, bus, pc);
+                result.next_pc = exec.next_pc;
+                result.branch_taken = exec.branch_taken;
+                if (!exec.valid) {
+                    take_exception(result, exec.trap_cause, exec.trap_value,
+                                   exec.error);
+                }
+                return;
+            }
+        }
+        if (config.enable_zcmt) {
+            auto decoded = zcmt_decoder.decode(c_instr);
+            if (decoded.type != zcmt::InstrType::ILLEGAL) {
+                result.mnemonic = decoded.mnemonic();
+                auto exec = zcmt_executor.execute(decoded, regs, bus,
+                                                  csrs.get(zicsr::csr_addr::JVT),
+                                                  pc);
+                result.next_pc = exec.next_pc;
+                result.branch_taken = exec.branch_taken;
+                if (!exec.valid) {
+                    take_exception(result, exec.trap_cause, exec.trap_value,
+                                   exec.error);
+                }
+                return;
+            }
         }
         
         auto decoded = c_decoder.decode(c_instr);

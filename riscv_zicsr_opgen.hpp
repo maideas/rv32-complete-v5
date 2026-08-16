@@ -73,6 +73,7 @@ class RNG {
         0x001,  // fflags
         0x002,  // frm
         0x003,  // fcsr
+        0x017,  // jvt (Zcmt; WARL, mode hardwired to 0)
         0x300,  // mstatus
         0x304,  // mie
         0x305,  // mtvec

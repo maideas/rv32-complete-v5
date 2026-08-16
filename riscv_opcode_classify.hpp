@@ -11,13 +11,16 @@
  * decoder strictness (invalid encodings classify as false everywhere).
  *
  * Notes:
- *  - Compressed extensions (C, Zcf a.k.a. "FC") use only the low 16 bits
- *    of the opcode value; the predicate first checks the 16-bit encoding
- *    space marker (bits [1:0] != 0b11).
+ *  - Compressed extensions (C, Zcf a.k.a. "FC", Zcb, Zcmp, Zcmt) use only
+ *    the low 16 bits of the opcode value; the predicate first checks the
+ *    16-bit encoding space marker (bits [1:0] != 0b11).
  *  - RV32I here includes the privileged instructions the base decoder
  *    handles (MRET, WFI; SRET/SFENCE.VMA when S-mode is enabled).
  *  - Zicsr is restricted to the CSR funct3 encodings (1-3, 5-7) of the
  *    SYSTEM opcode; ECALL/EBREAK/MRET/... classify as RV32I.
+ *  - Zcb classification assumes the prerequisite extensions are present
+ *    (C.MUL needs M/Zmmul; C.SEXT.B/C.ZEXT.H/C.SEXT.H need Zbb), matching
+ *    the default-constructed zcb::Decoder.
  ******************************************************************************/
 
 #ifndef RISCV_OPCODE_CLASSIFY_HPP
@@ -36,6 +39,9 @@
 #include "riscv_zbb.hpp"
 #include "riscv_zbs.hpp"
 #include "riscv_zicond.hpp"
+#include "riscv_zcb.hpp"
+#include "riscv_zcmp.hpp"
+#include "riscv_zcmt.hpp"
 
 namespace riscv {
 
@@ -116,6 +122,27 @@ public:
                rv32fc::InstrType::ILLEGAL;
     }
 
+    // Zcb: additional compressed integer instructions.
+    bool opcode_is_zcb(uint32_t opcode) const {
+        if (!is_compressed(opcode)) return false;
+        return zcb_dec_.decode(static_cast<uint16_t>(opcode)).type !=
+               zcb::InstrType::ILLEGAL;
+    }
+
+    // Zcmp: compressed prologue/epilogue (push/pop/popret(z), mv*01*).
+    bool opcode_is_zcmp(uint32_t opcode) const {
+        if (!is_compressed(opcode)) return false;
+        return zcmp_dec_.decode(static_cast<uint16_t>(opcode)).type !=
+               zcmp::InstrType::ILLEGAL;
+    }
+
+    // Zcmt: compressed table jumps (cm.jt/cm.jalt).
+    bool opcode_is_zcmt(uint32_t opcode) const {
+        if (!is_compressed(opcode)) return false;
+        return zcmt_dec_.decode(static_cast<uint16_t>(opcode)).type !=
+               zcmt::InstrType::ILLEGAL;
+    }
+
 private:
     // 16-bit encodings occupy the space where bits [1:0] != 0b11.
     static bool is_compressed(uint32_t opcode) {
@@ -134,6 +161,9 @@ private:
     zbb::Decoder      zbb_dec_;
     zbs::Decoder      zbs_dec_;
     zicond::Decoder   zicond_dec_;
+    zcb::Decoder      zcb_dec_;
+    zcmp::Decoder     zcmp_dec_;
+    zcmt::Decoder     zcmt_dec_;
 };
 
 } // namespace riscv

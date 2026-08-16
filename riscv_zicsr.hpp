@@ -28,6 +28,7 @@ namespace csr_addr {
     constexpr uint16_t FFLAGS      = 0x001;  // URW - Floating-point accrued exceptions
     constexpr uint16_t FRM         = 0x002;  // URW - Floating-point dynamic rounding mode
     constexpr uint16_t FCSR        = 0x003;  // URW - Floating-point control and status
+    constexpr uint16_t JVT         = 0x017;  // URW - Jump vector table base + mode (Zcmt)
     
     // =========================================================================
     // User Counter/Timers (read-only shadows of machine counters)
@@ -140,6 +141,8 @@ struct CSRPermissions {
  * - S-mode CSRs, medeleg/mideleg and mcounteren/scounteren exist when the
  *   corresponding modes are enabled; time/timeh are read-only aliases of
  *   mcycle/mcycleh.
+ * - The Zcmt jvt CSR exists when Zcmt is enabled (set_zcmt); its mode
+ *   field is WARL hardwired to 0 (jump table mode).
  */
 class CSRFile {
 public:
@@ -187,6 +190,7 @@ private:
     ReadCallback read_callback;
     WriteCallback write_callback;
     bool f_extension = true;        // fflags/frm/fcsr exist and FS/SD are set
+    bool zcmt_enabled = false;      // true if the Zcmt jvt CSR exists
     bool s_mode_enabled = false;      // true if Supervisor mode is implemented
     bool u_mode_enabled = false;      // true if User mode is implemented
     uint32_t mepc_mask = ~1u;       // ~1 with C (IALIGN=16), ~3 without
@@ -236,6 +240,11 @@ private:
         
         // Floating-point state (single fcsr cell backs fflags/frm/fcsr)
         csrs[csr_addr::FCSR] = 0;
+        
+        // Zcmt jump vector table (base = 0, mode = 0 = jump table mode)
+        if (zcmt_enabled) {
+            csrs[csr_addr::JVT] = 0;
+        }
         
         // Machine information registers (read-only by address encoding)
         csrs[csr_addr::MISA] = 0x40000100;      // set by the CPU via set_misa()
@@ -295,6 +304,9 @@ public:
     }
     
     // Configuration hooks used by the integrating CPU --------------------
+    
+    void set_zcmt(bool enabled) { zcmt_enabled = enabled; }
+    bool has_zcmt() const { return zcmt_enabled; }
     
     void set_f_extension(bool enabled) {
         f_extension = enabled;
@@ -477,6 +489,13 @@ public:
             case csr_addr::MENVCFG:
             case csr_addr::MENVCFGH:
                 // WARL all-zero (little-endian, no envcfg features).
+                break;
+            case csr_addr::JVT:
+                // WARL: only jump table mode (mode = 0) is implemented,
+                // so the mode field [5:0] is hardwired to 0. The base
+                // field accepts any value (always 64-byte aligned by
+                // construction, base[5:0] implicit zero).
+                csrs[csr_addr::JVT] = value & ~0x3Fu;
                 break;
             case csr_addr::MIE:
                 csrs[csr_addr::MIE] = value & MI_MASK;
@@ -809,6 +828,7 @@ inline std::string csr_name(uint16_t addr) {
         case csr_addr::FFLAGS:     return "fflags";
         case csr_addr::FRM:        return "frm";
         case csr_addr::FCSR:       return "fcsr";
+        case csr_addr::JVT:        return "jvt";
         
         // User counters
         case csr_addr::CYCLE:      return "cycle";

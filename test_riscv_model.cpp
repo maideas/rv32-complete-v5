@@ -1,11 +1,15 @@
 /*******************************************************************************
- * Test suite for the RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond
+ * Test suite for the RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond_Zcb_Zcmp_Zcmt
  * reference model.
  *
  * Covers:
  *   - Regressions for every bug fixed in the review
  *     (decode strictness, C.JALR ordering, Zicond encoding, CSR behavior,
  *      F-extension corner cases, counters, traps, ...)
+ *   - Zc code-size family: Zcb (incl. M/Zbb prerequisite gating), Zcmp
+ *     (golden spec encodings, push/pop expansion, trap mid-sequence
+ *     semantics, sp commit rules), Zcmt (table jump, jvt CSR WARL mode,
+ *     table fetch fault contract)
  *   - Full-CPU integration of all extensions (dispatch, traps, interrupts,
  *     MRET/SRET, misalignment policy, access faults)
  *   - Supervisor/User mode support (trap delegation, S-mode interrupts,
@@ -43,7 +47,11 @@
 #include "riscv_zbb_opgen.hpp"
 #include "riscv_zbs_opgen.hpp"
 #include "riscv_zicond_opgen.hpp"
+#include "riscv_zcb_opgen.hpp"
+#include "riscv_zcmp_opgen.hpp"
+#include "riscv_zcmt_opgen.hpp"
 #include "riscv_illegal_opgen.hpp"
+#include "riscv_opcode_classify.hpp"
 
 #include <cfenv>
 #include <cmath>
@@ -963,6 +971,517 @@ static void test_rv32fc() {
             CHECK(dec.is_compressed_float(op));
             CHECK(dec.decode(op).type != rv32fc::InstrType::ILLEGAL);
         }
+        PASS();
+    }
+}
+
+// ============================================================================
+// H2. Zcb / Zcmp / Zcmt (Zc code-size family)
+// ============================================================================
+
+static void test_zc_extensions() {
+    printf("H2. Zcb / Zcmp / Zcmt\n");
+    
+    // ---- Zcb ------------------------------------------------------------
+    
+    {
+        TEST("Zcb golden encodings decode with correct fields");
+        zcb::Decoder dec;
+        // c.lbu x9, 2(x8)
+        CHECK_EQ(zcb::encode::c_lbu(9, 8, 2), 0x8024u);
+        auto d = dec.decode(0x8024);
+        CHECK(d.type == zcb::InstrType::C_LBU);
+        CHECK_EQ(d.rd, 9); CHECK_EQ(d.rs1, 8); CHECK_EQ(d.uimm, 2u);
+        // c.lh x8, 2(x9)
+        CHECK_EQ(zcb::encode::c_lh(8, 9, 2), 0x84E0u);
+        d = dec.decode(0x84E0);
+        CHECK(d.type == zcb::InstrType::C_LH);
+        CHECK_EQ(d.rd, 8); CHECK_EQ(d.rs1, 9); CHECK_EQ(d.uimm, 2u);
+        // c.sh x9, 2(x8)
+        CHECK_EQ(zcb::encode::c_sh(9, 8, 2), 0x8C24u);
+        d = dec.decode(0x8C24);
+        CHECK(d.type == zcb::InstrType::C_SH);
+        CHECK_EQ(d.rs2, 9); CHECK_EQ(d.rs1, 8); CHECK_EQ(d.uimm, 2u);
+        // Unary group and c.mul
+        CHECK_EQ(zcb::encode::c_zext_b(8), 0x9C61u);
+        CHECK_EQ(zcb::encode::c_mul(8, 9), 0x9C45u);
+        CHECK(dec.decode(0x9C61).type == zcb::InstrType::C_ZEXT_B);
+        d = dec.decode(0x9C45);
+        CHECK(d.type == zcb::InstrType::C_MUL);
+        CHECK_EQ(d.rd, 8); CHECK_EQ(d.rs2, 9);
+        PASS();
+    }
+    {
+        TEST("Zcb load/store semantics (byte/halfword, sign/zero)");
+        auto sys = make_sys();
+        sys.memory.write32(0x100, 0x8000FF7F);
+        sys.cpu.regs.write(8, 0x100);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcb::encode::c_lbu(9, 8, 1));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(9), 0xFFu);
+        r = sys.cpu.step(sys.memory, zcb::encode::c_lhu(9, 8, 2));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(9), 0x8000u);
+        r = sys.cpu.step(sys.memory, zcb::encode::c_lh(9, 8, 2));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(9), 0xFFFF8000u);   // sign-extended
+        sys.cpu.regs.write(9, 0xAABBCCDD);
+        r = sys.cpu.step(sys.memory, zcb::encode::c_sb(9, 8, 0));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.memory.read8(0x100), 0xDDu);
+        r = sys.cpu.step(sys.memory, zcb::encode::c_sh(9, 8, 2));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.memory.read16(0x102), 0xCCDDu);
+        PASS();
+    }
+    {
+        TEST("Zcb unary ops and c.mul semantics");
+        auto sys = make_sys();
+        sys.cpu.pc = 0x40;
+        sys.cpu.regs.write(8, 0xDEADBE80);
+        CHECK(!sys.cpu.step(sys.memory, zcb::encode::c_zext_b(8)).trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0x80u);
+        sys.cpu.regs.write(8, 0xDEADBE80);
+        CHECK(!sys.cpu.step(sys.memory, zcb::encode::c_sext_b(8)).trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0xFFFFFF80u);
+        sys.cpu.regs.write(8, 0xDEADBE80);
+        CHECK(!sys.cpu.step(sys.memory, zcb::encode::c_zext_h(8)).trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0xBE80u);
+        sys.cpu.regs.write(8, 0xDEADBE80);
+        CHECK(!sys.cpu.step(sys.memory, zcb::encode::c_sext_h(8)).trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0xFFFFBE80u);
+        sys.cpu.regs.write(8, 0xDEADBE80);
+        CHECK(!sys.cpu.step(sys.memory, zcb::encode::c_not(8)).trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0x2152417Fu);
+        sys.cpu.regs.write(8, 7);
+        sys.cpu.regs.write(9, 6);
+        CHECK(!sys.cpu.step(sys.memory, zcb::encode::c_mul(8, 9)).trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 42u);
+        PASS();
+    }
+    {
+        TEST("Zcb misaligned halfword accesses trap with mtval = address");
+        auto sys = make_sys();
+        sys.cpu.regs.write(8, 0x101);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcb::encode::c_lh(9, 8, 0));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::LOAD_ADDR_MISALIGNED);
+        CHECK_EQ(r.trap_value, 0x101u);
+        r = sys.cpu.step(sys.memory, zcb::encode::c_sh(9, 8, 0));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::STORE_ADDR_MISALIGNED);
+        CHECK_EQ(r.trap_value, 0x101u);
+        PASS();
+    }
+    {
+        TEST("Zcb reserved sub-encodings decode as ILLEGAL");
+        zcb::Decoder dec;
+        // Quadrant 0 funct3 = 100, slots 12..10 = 100-111
+        for (uint32_t sub = 4; sub < 8; sub++) {
+            CHECK(dec.decode(static_cast<uint16_t>(
+                      (0b100u << 13) | (sub << 10) | 0xFCu)).type ==
+                  zcb::InstrType::ILLEGAL);
+        }
+        // c.sh with bit6 = 1
+        CHECK(dec.decode(static_cast<uint16_t>(
+                  (0b100u << 13) | (0b011u << 10) | (1u << 6) | 0x80u)).type ==
+              zcb::InstrType::ILLEGAL);
+        // RV64 slots c.subw / c.addw (funct2 = 00 / 01)
+        for (uint32_t f2 = 0; f2 < 2; f2++) {
+            CHECK(dec.decode(static_cast<uint16_t>(
+                      (0b100u << 13) | (1u << 12) | (0b11u << 10) |
+                      (f2 << 5) | 0x01u)).type == zcb::InstrType::ILLEGAL);
+        }
+        // Unary 100 (c.zext.w, RV64-only), 110, 111
+        const uint32_t bad_unary[] = {4u, 6u, 7u};
+        for (uint32_t op : bad_unary) {
+            CHECK(dec.decode(static_cast<uint16_t>(
+                      (0b100u << 13) | (0b111u << 10) | (0b11u << 5) |
+                      (op << 2) | 0x01u)).type == zcb::InstrType::ILLEGAL);
+        }
+        PASS();
+    }
+    {
+        TEST("Zcb prerequisite gating: c.mul needs M, sext/zext.h need Zbb");
+        // M disabled: c.mul illegal, the rest of Zcb still works
+        CPUConfig cfg; cfg.enable_m_extension = false;
+        auto sys = make_sys(64 * 1024, cfg);
+        sys.cpu.regs.write(8, 0x11);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcb::encode::c_mul(8, 9));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        CHECK_EQ(r.trap_value, (uint32_t)zcb::encode::c_mul(8, 9));
+        r = sys.cpu.step(sys.memory, zcb::encode::c_zext_b(8));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0x11u);
+        
+        // Zbb disabled: c.sext.b/c.zext.h/c.sext.h illegal;
+        // c.zext.b/c.not/c.mul remain valid.
+        CPUConfig cfg2; cfg2.enable_zbb = false;
+        auto sys2 = make_sys(64 * 1024, cfg2);
+        sys2.cpu.regs.write(8, 0x80);
+        sys2.cpu.pc = 0x40;
+        const uint16_t zbb_dep[] = {zcb::encode::c_sext_b(8),
+                                    zcb::encode::c_zext_h(8),
+                                    zcb::encode::c_sext_h(8)};
+        for (uint16_t op : zbb_dep) {
+            r = sys2.cpu.step(sys2.memory, op);
+            CHECK(r.trap);
+            CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+            CHECK_EQ(r.trap_value, (uint32_t)op);
+        }
+        CHECK(!sys2.cpu.step(sys2.memory, zcb::encode::c_zext_b(8)).trap);
+        CHECK_EQ(sys2.cpu.regs.read(8), 0x80u);
+        CHECK(!sys2.cpu.step(sys2.memory, zcb::encode::c_not(8)).trap);
+        CHECK_EQ(sys2.cpu.regs.read(8), ~0x80u);
+        sys2.cpu.regs.write(9, 3);
+        CHECK(!sys2.cpu.step(sys2.memory, zcb::encode::c_mul(8, 9)).trap);
+        CHECK_EQ(sys2.cpu.regs.read(8), (~0x80u) * 3u);
+        PASS();
+    }
+    {
+        TEST("Zcb disabled: Zcb encodings trap as illegal (mtval = parcel)");
+        CPUConfig cfg; cfg.enable_zcb = false;
+        auto sys = make_sys(64 * 1024, cfg);
+        sys.cpu.csrs.write(zicsr::csr_addr::MTVEC, 0x200);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcb::encode::c_zext_b(8));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        CHECK_EQ(r.trap_value, (uint32_t)zcb::encode::c_zext_b(8));
+        PASS();
+    }
+    
+    // ---- Zcmp -----------------------------------------------------------
+    
+    {
+        TEST("Zcmp golden encodings (spec examples) and stack_adj table");
+        zcmp::Decoder dec;
+        // From the Zcmp spec: cm.push {ra, s0-s11}, -96 = 0xb8fa
+        CHECK_EQ(zcmp::encode::cm_push(15, 2), 0xB8FAu);
+        // cm.popretz {ra, s0-s11}, 96 = 0xbcfa
+        CHECK_EQ(zcmp::encode::cm_popretz(15, 2), 0xBCFAu);
+        auto d = dec.decode(0xB8FA);
+        CHECK(d.type == zcmp::InstrType::CM_PUSH);
+        CHECK_EQ(d.rlist, 15); CHECK_EQ(d.spimm, 2);
+        CHECK_EQ(d.stack_adj(), 96u);
+        d = dec.decode(0xBCFA);
+        CHECK(d.type == zcmp::InstrType::CM_POPRETZ);
+        CHECK_EQ(d.stack_adj(), 96u);
+        // stack_adj_base table (RV32I)
+        CHECK_EQ(zcmp::stack_adj_base(4), 16u);
+        CHECK_EQ(zcmp::stack_adj_base(7), 16u);
+        CHECK_EQ(zcmp::stack_adj_base(8), 32u);
+        CHECK_EQ(zcmp::stack_adj_base(11), 32u);
+        CHECK_EQ(zcmp::stack_adj_base(12), 48u);
+        CHECK_EQ(zcmp::stack_adj_base(14), 48u);
+        CHECK_EQ(zcmp::stack_adj_base(15), 64u);
+        PASS();
+    }
+    {
+        TEST("cm.push {ra, s0-s2}, -64 expands per the spec example");
+        auto sys = make_sys();
+        sys.cpu.regs.write(2, 0x1000);   // sp
+        sys.cpu.regs.write(1, 0xAAAA);   // ra
+        sys.cpu.regs.write(8, 0x1111);   // s0
+        sys.cpu.regs.write(9, 0x2222);   // s1
+        sys.cpu.regs.write(18, 0x3333);  // s2
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_push(7, 3));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.memory.read32(0xFFCu), 0x3333u);  // s2 at -4(sp)
+        CHECK_EQ(sys.memory.read32(0xFF8u), 0x2222u);  // s1 at -8(sp)
+        CHECK_EQ(sys.memory.read32(0xFF4u), 0x1111u);  // s0 at -12(sp)
+        CHECK_EQ(sys.memory.read32(0xFF0u), 0xAAAAu);  // ra at -16(sp)
+        CHECK_EQ(sys.cpu.regs.read(2), 0x1000u - 64u); // sp -= 64
+        PASS();
+    }
+    {
+        TEST("cm.pop {ra, s0-s3}, 48 expands per the spec example");
+        auto sys = make_sys();
+        sys.cpu.regs.write(2, 0x100);    // sp
+        sys.memory.write32(0x12C, 0xD3); // s3 at 44(sp)
+        sys.memory.write32(0x128, 0xD2); // s2 at 40(sp)
+        sys.memory.write32(0x124, 0xD1); // s1 at 36(sp)
+        sys.memory.write32(0x120, 0xD0); // s0 at 32(sp)
+        sys.memory.write32(0x11C, 0xDA); // ra at 28(sp)
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_pop(8, 1));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(19), 0xD3u);  // s3
+        CHECK_EQ(sys.cpu.regs.read(18), 0xD2u);  // s2
+        CHECK_EQ(sys.cpu.regs.read(9), 0xD1u);   // s1
+        CHECK_EQ(sys.cpu.regs.read(8), 0xD0u);   // s0
+        CHECK_EQ(sys.cpu.regs.read(1), 0xDAu);   // ra
+        CHECK_EQ(sys.cpu.regs.read(2), 0x100u + 48u);
+        CHECK(!r.branch_taken);
+        PASS();
+    }
+    {
+        TEST("cm.push/cm.pop round trip preserves the full register list");
+        auto sys = make_sys();
+        sys.cpu.regs.write(2, 0x2000);
+        const int list[13] = {1, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
+        uint32_t vals[13];
+        for (int i = 0; i < 13; i++) {
+            vals[i] = 0xC0DE0000u + i;
+            sys.cpu.regs.write(list[i], vals[i]);
+        }
+        sys.cpu.pc = 0x40;
+        CHECK(!sys.cpu.step(sys.memory, zcmp::encode::cm_push(15, 0)).trap);
+        CHECK_EQ(sys.cpu.regs.read(2), 0x2000u - 64u);
+        for (int r_ : list) sys.cpu.regs.write(r_, 0xDEAD);   // clobber
+        CHECK(!sys.cpu.step(sys.memory, zcmp::encode::cm_pop(15, 0)).trap);
+        CHECK_EQ(sys.cpu.regs.read(2), 0x2000u);
+        for (int i = 0; i < 13; i++)
+            CHECK_EQ(sys.cpu.regs.read(list[i]), vals[i]);
+        PASS();
+    }
+    {
+        TEST("cm.popret returns to the loaded ra; cm.popretz also clears a0");
+        auto sys = make_sys();
+        sys.cpu.regs.write(2, 0x100);
+        sys.memory.write32(0x10C, 0x246);  // ra at 12(sp), rlist=4, adj=16
+        sys.cpu.regs.write(10, 0xFFFF);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_popret(4, 0));
+        CHECK(!r.trap);
+        CHECK(r.branch_taken);
+        CHECK_EQ(r.next_pc, 0x246u);
+        CHECK_EQ(sys.cpu.regs.read(2), 0x110u);
+        CHECK_EQ(sys.cpu.regs.read(10), 0xFFFFu);   // untouched by popret
+        
+        sys.cpu.regs.write(2, 0x100);
+        sys.cpu.pc = 0x40;
+        r = sys.cpu.step(sys.memory, zcmp::encode::cm_popretz(4, 0));
+        CHECK(!r.trap);
+        CHECK(r.branch_taken);
+        CHECK_EQ(r.next_pc, 0x246u);
+        CHECK_EQ(sys.cpu.regs.read(10), 0u);        // a0 cleared
+        PASS();
+    }
+    {
+        TEST("cm.mvsa01 / cm.mva01s move a0-a1 atomically");
+        auto sys = make_sys();
+        sys.cpu.regs.write(10, 0xA0);
+        sys.cpu.regs.write(11, 0xA1);
+        sys.cpu.pc = 0x40;
+        // cm.mvsa01 s0, s2: s0 = a0, s2 = a1
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_mvsa01(0, 2));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0xA0u);
+        CHECK_EQ(sys.cpu.regs.read(18), 0xA1u);
+        // cm.mva01s s1, s3: a0 = s1, a1 = s3
+        sys.cpu.regs.write(9, 0xB0);
+        sys.cpu.regs.write(19, 0xB1);
+        r = sys.cpu.step(sys.memory, zcmp::encode::cm_mva01s(1, 3));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(10), 0xB0u);
+        CHECK_EQ(sys.cpu.regs.read(11), 0xB1u);
+        // sreg mapping: 0->s0 (x8), 1->s1 (x9), 2-7->s2-s7 (x18-x23)
+        CHECK_EQ(zcmp::sreg_to_xreg(0), 8);
+        CHECK_EQ(zcmp::sreg_to_xreg(1), 9);
+        CHECK_EQ(zcmp::sreg_to_xreg(2), 18);
+        CHECK_EQ(zcmp::sreg_to_xreg(7), 23);
+        PASS();
+    }
+    {
+        TEST("Zcmp reserved encodings decode as ILLEGAL");
+        zcmp::Decoder dec;
+        // rlist 0-3 reserved for all four push/pop slots
+        for (uint8_t rlist = 0; rlist < 4; rlist++) {
+            CHECK(dec.decode(zcmp::encode::cm_push(rlist, 0)).type == zcmp::InstrType::ILLEGAL);
+            CHECK(dec.decode(zcmp::encode::cm_pop(rlist, 0)).type == zcmp::InstrType::ILLEGAL);
+            CHECK(dec.decode(zcmp::encode::cm_popretz(rlist, 0)).type == zcmp::InstrType::ILLEGAL);
+            CHECK(dec.decode(zcmp::encode::cm_popret(rlist, 0)).type == zcmp::InstrType::ILLEGAL);
+        }
+        // cm.mvsa01 with r1s' == r2s' is reserved; cm.mva01s allows it
+        CHECK(dec.decode(zcmp::encode::cm_mvsa01(3, 3)).type == zcmp::InstrType::ILLEGAL);
+        CHECK(dec.decode(zcmp::encode::cm_mva01s(3, 3)).type == zcmp::InstrType::CM_MVA01S);
+        // Unallocated slots: 12..8 = 11001, and 12..10 = 011 with 6..5 = 00
+        CHECK(dec.decode(static_cast<uint16_t>(
+                  (0b101u << 13) | (0b11001u << 8) | 0xFEu)).type ==
+              zcmp::InstrType::ILLEGAL);
+        CHECK(dec.decode(static_cast<uint16_t>(
+                  (0b101u << 13) | (0b011u << 10) | (0b00u << 5) | 0x92u)).type ==
+              zcmp::InstrType::ILLEGAL);
+        PASS();
+    }
+    {
+        TEST("cm.push store fault: sp not committed, mepc = pc, mtval = address");
+        auto sys = make_sys(4096);
+        sys.cpu.csrs.write(zicsr::csr_addr::MTVEC, 0x200);
+        sys.cpu.regs.write(2, 0x10);     // sp too small for 13 registers
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_push(15, 0));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::STORE_ACCESS_FAULT);
+        CHECK_EQ(r.trap_value, 0xFFFFFFFCu);   // first faulting store address
+        CHECK_EQ(sys.cpu.regs.read(2), 0x10u); // sp NOT adjusted
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MEPC), 0x40u);
+        PASS();
+    }
+    {
+        TEST("cm.pop load fault: sp not committed, mtval = faulting address");
+        auto sys = make_sys(4096);
+        sys.cpu.csrs.write(zicsr::csr_addr::MTVEC, 0x200);
+        sys.cpu.regs.write(2, 0xFC0);    // sp + adj - 4 lands outside memory
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_pop(15, 3));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::LOAD_ACCESS_FAULT);
+        CHECK_EQ(r.trap_value, 0xFC0u + 112u - 4u);
+        CHECK_EQ(sys.cpu.regs.read(2), 0xFC0u);
+        PASS();
+    }
+    {
+        TEST("cm.push with misaligned sp traps cause 6, sp unchanged");
+        auto sys = make_sys(4096);
+        sys.cpu.regs.write(2, 0x102);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_push(4, 0));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::STORE_ADDR_MISALIGNED);
+        CHECK_EQ(r.trap_value, 0xFEu);
+        CHECK_EQ(sys.cpu.regs.read(2), 0x102u);
+        PASS();
+    }
+    {
+        TEST("Zcmp disabled: cm.push traps as illegal (mtval = parcel)");
+        CPUConfig cfg; cfg.enable_zcmp = false;
+        auto sys = make_sys(64 * 1024, cfg);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_push(15, 0));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        CHECK_EQ(r.trap_value, (uint32_t)zcmp::encode::cm_push(15, 0));
+        PASS();
+    }
+    
+    // ---- Zcmt -----------------------------------------------------------
+    
+    {
+        TEST("Zcmt golden encodings and decode");
+        zcmt::Decoder dec;
+        CHECK_EQ(zcmt::encode::cm_jt(0), 0xA002u);
+        CHECK_EQ(zcmt::encode::cm_jt(31), 0xA07Eu);
+        CHECK_EQ(zcmt::encode::cm_jalt(32), 0xA082u);
+        CHECK_EQ(zcmt::encode::cm_jalt(255), 0xA3FEu);
+        auto d = dec.decode(0xA002);
+        CHECK(d.type == zcmt::InstrType::CM_JT);
+        CHECK_EQ(d.index, 0);
+        d = dec.decode(0xA082);
+        CHECK(d.type == zcmt::InstrType::CM_JALT);
+        CHECK_EQ(d.index, 32);
+        PASS();
+    }
+    {
+        TEST("cm.jt / cm.jalt jump through the table; cm.jalt links ra");
+        auto sys = make_sys();
+        sys.cpu.csrs.write(zicsr::csr_addr::JVT, 0x1000);
+        sys.memory.write32(0x1000 + 5 * 4, 0x2001);   // entry 5 -> 0x2000
+        sys.memory.write32(0x1000 + 40 * 4, 0x3003);  // entry 40 -> 0x3002
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmt::encode::cm_jt(5));
+        CHECK(!r.trap);
+        CHECK(r.branch_taken);
+        CHECK_EQ(r.next_pc, 0x2000u);                 // bit 0 cleared
+        CHECK_EQ(sys.cpu.regs.read(1), 0u);           // no link
+        sys.cpu.pc = 0x40;
+        r = sys.cpu.step(sys.memory, zcmt::encode::cm_jalt(40));
+        CHECK(!r.trap);
+        CHECK_EQ(r.next_pc, 0x3002u);
+        CHECK_EQ(sys.cpu.regs.read(1), 0x42u);        // ra = pc + 2
+        PASS();
+    }
+    {
+        TEST("Table fetch fault: cause 1, mtval = table address, mepc = pc");
+        auto sys = make_sys(4096);
+        sys.cpu.csrs.write(zicsr::csr_addr::MTVEC, 0x200);
+        sys.cpu.csrs.write(zicsr::csr_addr::JVT, 0x1000);  // outside memory
+        sys.cpu.regs.write(1, 0x55);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmt::encode::cm_jalt(7));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::INSTR_ACCESS_FAULT);
+        CHECK_EQ(r.trap_value, 0x1000u + 7u * 4u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MEPC), 0x40u);
+        CHECK_EQ(sys.cpu.regs.read(1), 0x55u);   // link NOT written on fault
+        PASS();
+    }
+    {
+        TEST("jvt CSR: reset 0, base RW, mode WARL hardwired to 0");
+        auto sys = make_sys();
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::JVT), 0u);
+        sys.cpu.pc = 0x40;
+        // csrrw x5, jvt, x6 with x6 = 0xFFFFFFFF -> base kept, mode = 0
+        sys.cpu.regs.write(6, 0xFFFFFFFF);
+        auto r = sys.cpu.step(sys.memory,
+                              zicsr::encode::csrrw(5, zicsr::csr_addr::JVT, 6));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.regs.read(5), 0u);            // old value
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::JVT), 0xFFFFFFC0u);
+        // Write mode bits only -> reads back 0 (only jump table mode exists)
+        sys.cpu.regs.write(6, 0x3F);
+        r = sys.cpu.step(sys.memory,
+                         zicsr::encode::csrrw(0, zicsr::csr_addr::JVT, 6));
+        CHECK(!r.trap);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::JVT), 0u);
+        PASS();
+    }
+    {
+        TEST("Zcmt disabled: cm.jt illegal and jvt CSR does not exist");
+        CPUConfig cfg; cfg.enable_zcmt = false;
+        auto sys = make_sys(64 * 1024, cfg);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmt::encode::cm_jt(1));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        CHECK_EQ(r.trap_value, (uint32_t)zcmt::encode::cm_jt(1));
+        r = sys.cpu.step(sys.memory,
+                         zicsr::encode::csrrs(5, zicsr::csr_addr::JVT, 0));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        PASS();
+    }
+    
+    // ---- Cross-cutting ---------------------------------------------------
+    
+    {
+        TEST("OpcodeClassifier covers Zcb / Zcmp / Zcmt exactly");
+        OpcodeClassifier cl;
+        CHECK(cl.opcode_is_zcb(0x9C61));        // c.zext.b x8
+        CHECK(cl.opcode_is_zcb(0x8024));        // c.lbu x9, 2(x8)
+        CHECK(cl.opcode_is_zcmp(0xB8FA));       // cm.push {ra,s0-s11},-96
+        CHECK(cl.opcode_is_zcmp(zcmp::encode::cm_mva01s(1, 2)));
+        CHECK(cl.opcode_is_zcmt(0xA002));       // cm.jt 0
+        CHECK(cl.opcode_is_zcmt(0xA3FE));       // cm.jalt 255
+        // No cross-claims; base C does not claim the new encodings
+        CHECK(!cl.opcode_is_rv32c(0x9C61));
+        CHECK(!cl.opcode_is_rv32c(0xB8FA));
+        CHECK(!cl.opcode_is_rv32c(0xA002));
+        CHECK(!cl.opcode_is_zcb(0x0001));       // c.nop
+        CHECK(!cl.opcode_is_zcmp(0x0001));
+        CHECK(!cl.opcode_is_zcmt(0x0001));
+        CHECK(cl.opcode_is_rv32c(0x0001));
+        // Reserved sub-encodings classify false everywhere
+        CHECK(!cl.opcode_is_zcb((0b100u << 13) | (0b111u << 10) |
+                                (0b11u << 5) | (0b110u << 2) | 0x01u));
+        CHECK(!cl.opcode_is_zcmp(zcmp::encode::cm_push(2, 0)));
+        PASS();
+    }
+    {
+        TEST("disasm() renders the new compressed mnemonics");
+        auto sys = make_sys();
+        sys.memory.write16(0x100, 0x9C61);
+        CHECK(sys.disasm(0x100) == "c.zext.b s0");
+        sys.memory.write16(0x100, 0xB8FA);
+        CHECK(sys.disasm(0x100) == "cm.push {ra, s0-s11}, -96");
+        sys.memory.write16(0x100, 0xA002);
+        CHECK(sys.disasm(0x100) == "cm.jt 0");
         PASS();
     }
 }
@@ -2468,6 +2987,61 @@ static void test_opgen_coverage() {
         PASS();
     }
     {
+        TEST("Zcb/Zcmp/Zcmt opgens: all types, full field coverage");
+        zcb::opgen::OpcodeGenerator gzcb(120);
+        zcb::Decoder dzcb;
+        std::map<int,int> zcb_types;
+        std::set<uint32_t> lbu_imms, lhu_imms;
+        for (int k = 0; k < N; k++) {
+            auto d = dzcb.decode(gzcb.generate_random());
+            CHECK(d.type != zcb::InstrType::ILLEGAL);
+            zcb_types[(int)d.type]++;
+            if (d.type == zcb::InstrType::C_LBU) lbu_imms.insert(d.uimm);
+            if (d.type == zcb::InstrType::C_LHU) lhu_imms.insert(d.uimm);
+        }
+        CHECK_EQ((int)zcb_types.size(), 11);
+        CHECK(lbu_imms == std::set<uint32_t>({0, 1, 2, 3}));
+        CHECK(lhu_imms == std::set<uint32_t>({0, 2}));
+
+        zcmp::opgen::OpcodeGenerator gzcmp(121);
+        zcmp::Decoder dzcmp;
+        std::map<int,int> zcmp_types;
+        std::set<int> rlists, spimms;
+        for (int k = 0; k < N; k++) {
+            auto d = dzcmp.decode(gzcmp.generate_random());
+            CHECK(d.type != zcmp::InstrType::ILLEGAL);
+            zcmp_types[(int)d.type]++;
+            if (d.type == zcmp::InstrType::CM_MVSA01)
+                CHECK(d.r1s != d.r2s);   // reserved when equal
+            if (d.type == zcmp::InstrType::CM_PUSH ||
+                d.type == zcmp::InstrType::CM_POP ||
+                d.type == zcmp::InstrType::CM_POPRETZ ||
+                d.type == zcmp::InstrType::CM_POPRET) {
+                rlists.insert(d.rlist);
+                spimms.insert(d.spimm);
+            }
+        }
+        CHECK_EQ((int)zcmp_types.size(), 6);
+        CHECK_EQ(rlists.size(), 12u);   // 4..15
+        CHECK_EQ(spimms.size(), 4u);
+
+        zcmt::opgen::OpcodeGenerator gzcmt(122);
+        zcmt::Decoder dzcmt;
+        std::map<int,int> zcmt_types;
+        std::set<int> jt_idx, jalt_idx;
+        for (int k = 0; k < N; k++) {
+            auto d = dzcmt.decode(gzcmt.generate_random());
+            CHECK(d.type != zcmt::InstrType::ILLEGAL);
+            zcmt_types[(int)d.type]++;
+            if (d.type == zcmt::InstrType::CM_JT) jt_idx.insert(d.index);
+            else jalt_idx.insert(d.index);
+        }
+        CHECK_EQ((int)zcmt_types.size(), 2);
+        CHECK_EQ(jt_idx.size(), 32u);    // 0..31
+        CHECK_EQ(jalt_idx.size(), 224u); // 32..255
+        PASS();
+    }
+    {
         TEST("Zicsr opgen (M-only config) covers every always-implemented CSR");
         zicsr::opgen::OpcodeGenerator g(114);
         zicsr::Decoder dec;
@@ -2480,10 +3054,11 @@ static void test_opgen_coverage() {
             csrs.insert(d.csr);
         }
         CHECK_EQ((int)types.size(), 6);
-        // 19 writable M-mode CSRs + 12 read-only ones always exist.
+        // 20 writable CSRs (19 M-mode + user-level jvt from Zcmt) + 12
+        // read-only ones always exist in the default configuration.
         const uint16_t always[] = {
-            0x001, 0x002, 0x003, 0x300, 0x304, 0x305, 0x306, 0x310, 0x30A,
-            0x31A, 0x340, 0x341, 0x342, 0x343, 0x344,
+            0x001, 0x002, 0x003, 0x017, 0x300, 0x304, 0x305, 0x306, 0x310,
+            0x30A, 0x31A, 0x340, 0x341, 0x342, 0x343, 0x344,
             0xB00, 0xB02, 0xB80, 0xB82,
             0xC00, 0xC01, 0xC02, 0xC80, 0xC81, 0xC82,
             0xF11, 0xF12, 0xF13, 0xF14, 0xF15, 0x301,
@@ -2684,6 +3259,30 @@ static void test_opgen_coverage() {
             for (int k = 0; k < K; k++)
                 CHECK(!run(g.generate_random(), sys).trap);
         }
+        // Zcb stream: byte/halfword accesses stay in bounds and aligned
+        // (all regs = 0x800, uimm <= 3, halfword offsets even).
+        {
+            auto sys = make_sys(4096);
+            zcb::opgen::OpcodeGenerator g(411);
+            for (int k = 0; k < K; k++)
+                CHECK(!run(g.generate_random(), sys).trap);
+        }
+        // Zcmp stream: sp = 0x800 keeps every frame in bounds; cm.popret
+        // returns to ra = 0x800 (no fetch in-step, so no trap possible).
+        {
+            auto sys = make_sys(4096);
+            zcmp::opgen::OpcodeGenerator g(412);
+            for (int k = 0; k < K; k++)
+                CHECK(!run(g.generate_random(), sys).trap);
+        }
+        // Zcmt stream: jvt = 0 -> table reads at index*4 (in bounds);
+        // the jump target is not fetched in-step, so no trap possible.
+        {
+            auto sys = make_sys(4096);
+            zcmt::opgen::OpcodeGenerator g(413);
+            for (int k = 0; k < K; k++)
+                CHECK(!run(g.generate_random(), sys).trap);
+        }
         PASS();
     }
     {
@@ -2830,6 +3429,38 @@ static void test_opgen_masks() {
             for (int k = 0; k < 200; k++)
                 CHECK(dec.decode(g.generate_random()).type == zba::InstrType::SH2ADD);
         }
+        {
+            zcb::opgen::OpcodeGenerator g(519);
+            zcb::Decoder dec;
+            g.enable_group(zcb::opgen::groups::ALL, false);
+            g.enable_group(zcb::opgen::groups::MEM);
+            for (int k = 0; k < 1000; k++) {
+                auto t = dec.decode(g.generate_random()).type;
+                CHECK(t == zcb::InstrType::C_LBU || t == zcb::InstrType::C_LHU ||
+                      t == zcb::InstrType::C_LH || t == zcb::InstrType::C_SB ||
+                      t == zcb::InstrType::C_SH);
+            }
+        }
+        {
+            zcmp::opgen::OpcodeGenerator g(520);
+            zcmp::Decoder dec;
+            g.enable_group(zcmp::opgen::groups::ALL, false);
+            g.enable_group(zcmp::opgen::groups::PUSH_POP);
+            for (int k = 0; k < 1000; k++) {
+                auto t = dec.decode(g.generate_random()).type;
+                CHECK(t == zcmp::InstrType::CM_PUSH || t == zcmp::InstrType::CM_POP ||
+                      t == zcmp::InstrType::CM_POPRETZ ||
+                      t == zcmp::InstrType::CM_POPRET);
+            }
+        }
+        {
+            zcmt::opgen::OpcodeGenerator g(521);
+            zcmt::Decoder dec;
+            g.enable_group(zcmt::opgen::groups::ALL, false);
+            g.enable_group(zcmt::opgen::type_bit(zcmt::opgen::InstrType::CM_JALT));
+            for (int k = 0; k < 200; k++)
+                CHECK(dec.decode(g.generate_random()).type == zcmt::InstrType::CM_JALT);
+        }
         PASS();
     }
     {
@@ -2884,6 +3515,24 @@ static void test_opgen_masks() {
             rv32m::opgen::OpcodeGenerator a(515), b(515);
             b.enable_group(rv32m::opgen::groups::ALL);
             for (int k = 0; k < 200; k++)
+                CHECK_EQ(a.generate_random(), b.generate_random());
+        }
+        {
+            zcb::opgen::OpcodeGenerator a(522), b(522);
+            b.enable_group(zcb::opgen::groups::ALL);
+            for (int k = 0; k < 500; k++)
+                CHECK_EQ(a.generate_random(), b.generate_random());
+        }
+        {
+            zcmp::opgen::OpcodeGenerator a(523), b(523);
+            b.enable_group(zcmp::opgen::groups::ALL);
+            for (int k = 0; k < 500; k++)
+                CHECK_EQ(a.generate_random(), b.generate_random());
+        }
+        {
+            zcmt::opgen::OpcodeGenerator a(524), b(524);
+            b.enable_group(zcmt::opgen::groups::ALL);
+            for (int k = 0; k < 500; k++)
                 CHECK_EQ(a.generate_random(), b.generate_random());
         }
         PASS();
@@ -2944,6 +3593,12 @@ static void test_opgen_masks() {
                             rv32c::opgen::groups::HINTS), 0u);
         CHECK_EQ(popcount64(zbb::opgen::groups::COUNT_OPS), 3u);
         CHECK_EQ(popcount64(zbs::opgen::groups::EXTRACT), 2u);
+        CHECK_EQ(popcount64(zcb::opgen::groups::MEM), 5u);
+        CHECK_EQ(popcount64(zcb::opgen::groups::ALU), 6u);
+        CHECK_EQ(popcount64(zcb::opgen::groups::MEM &
+                            zcb::opgen::groups::ALU), 0u);
+        CHECK_EQ(popcount64(zcmp::opgen::groups::PUSH_POP), 4u);
+        CHECK_EQ(popcount64(zcmp::opgen::groups::MOVE), 2u);
         PASS();
     }
     {
@@ -3226,6 +3881,57 @@ static void test_illegal_opcodes() {
                 CHECK(check_illegal(sys, g.generate_random(), false, "Zicond disabled"));
             }
         }
+        // Zcb / Zcmp / Zcmt disabled
+        {
+            CPUConfig cfg; cfg.enable_zcb = false;
+            zcb::opgen::OpcodeGenerator g(313);
+            for (int k = 0; k < 200; k++) {
+                System sys(4096, cfg);
+                CHECK(check_illegal(sys, g.generate_random(), true, "Zcb disabled"));
+            }
+        }
+        {
+            CPUConfig cfg; cfg.enable_zcmp = false;
+            zcmp::opgen::OpcodeGenerator g(314);
+            for (int k = 0; k < 200; k++) {
+                System sys(4096, cfg);
+                CHECK(check_illegal(sys, g.generate_random(), true, "Zcmp disabled"));
+            }
+        }
+        {
+            CPUConfig cfg; cfg.enable_zcmt = false;
+            zcmt::opgen::OpcodeGenerator g(315);
+            for (int k = 0; k < 200; k++) {
+                System sys(4096, cfg);
+                CHECK(check_illegal(sys, g.generate_random(), true, "Zcmt disabled"));
+            }
+        }
+        // Zcb prerequisite gating: c.mul requires M, the sign/zero
+        // extends (except c.zext.b) require Zbb.
+        {
+            CPUConfig cfg; cfg.enable_m_extension = false;
+            zcb::opgen::OpcodeGenerator g(316);
+            for (int k = 0; k < 100; k++) {
+                System sys(4096, cfg);
+                CHECK(check_illegal(sys, g.generate(zcb::opgen::InstrType::C_MUL),
+                                    true, "c.mul without M"));
+            }
+        }
+        {
+            CPUConfig cfg; cfg.enable_zbb = false;
+            zcb::opgen::OpcodeGenerator g(317);
+            for (int k = 0; k < 100; k++) {
+                System sys(4096, cfg);
+                CHECK(check_illegal(sys, g.generate(zcb::opgen::InstrType::C_SEXT_B),
+                                    true, "c.sext.b without Zbb"));
+                System sys2(4096, cfg);
+                CHECK(check_illegal(sys2, g.generate(zcb::opgen::InstrType::C_ZEXT_H),
+                                    true, "c.zext.h without Zbb"));
+                System sys3(4096, cfg);
+                CHECK(check_illegal(sys3, g.generate(zcb::opgen::InstrType::C_SEXT_H),
+                                    true, "c.sext.h without Zbb"));
+            }
+        }
         PASS();
     }
 
@@ -3300,6 +4006,7 @@ int main() {
     test_bitmanip_zicond();
     test_rv32f();
     test_rv32fc();
+    test_zc_extensions();
     test_zicsr();
     test_traps_interrupts();
     test_supervisor_user_mode();

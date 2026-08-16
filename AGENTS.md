@@ -20,7 +20,8 @@ keep the suite warning- and UBSan-clean.
 - `riscv_cpu.hpp` — full CPU integrating all extensions (M-mode hart with
   optional S/U modes: trap delegation, S-mode interrupts, MRET/SRET)
 - `riscv_<ext>.hpp` — decoder/executor per extension
-  (rv32i/m/a/c/f/fc, zicsr, zifencei, zba, zbb, zbs, zicond)
+  (rv32i/m/a/c/f/fc, zicsr, zifencei, zba, zbb, zbs, zicond,
+  zcb, zcmp, zcmt)
 - `riscv_<ext>_opgen.hpp` — random opcode generators per extension (test stimulus)
 - `riscv_illegal_opgen.hpp` — spec-table-derived invalid-encoding generator
   (decoder-strictness stimulus; HINT encodings are valid, never emitted)

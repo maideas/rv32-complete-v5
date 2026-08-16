@@ -2,7 +2,8 @@
  * RISC-V Illegal Opcode Generator
  *
  * Generates encodings that are INVALID on a fully-enabled
- * RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond hart (M/S/U modes), for
+ * RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond_Zcb_Zcmp_Zcmt hart
+ * (M/S/U modes), for
  * verifying that an implementation rejects every one of them with a
  * precise illegal-instruction exception (cause 2, xtval = instruction
  * bits, xepc = faulting pc, no architectural side effects).
@@ -392,10 +393,26 @@ inline uint32_t gen_bad_lr(RNG& rng) {
 // Category 4: compressed (16-bit) reserved encodings (RV32, C + Zcf)
 // ============================================================================
 
-// Quadrant 0: funct3 = 001 (C.FLD, RV64), 100 (reserved), 101 (C.FSD, RV64)
+// Quadrant 0: funct3 = 001 (C.FLD) and 101 (C.FSD) belong to the D
+// extension (RV32DC/RV64DC) and are reserved on this D-less model.
+// (funct3 = 100 is the Zcb load/store group: partially valid, its
+// reserved sub-encodings are covered by gen_c_zcb_quad0_reserved.)
 inline uint32_t gen_c_quad0_bad_funct3(RNG& rng) {
-    static const uint32_t f3[] = {0b001, 0b100, 0b101};
+    static const uint32_t f3[] = {0b001, 0b101};
     return (rng.choice(f3) << 13) | (rng.bits32() & 0x1FFC) | 0b00;
+}
+
+// Quadrant 0, funct3 = 100 (Zcb): slots 12..10 = 100-111 are reserved,
+// and C.SH (12..10 = 011) with bit6 = 1 is reserved.
+inline uint32_t gen_c_zcb_quad0_reserved(RNG& rng) {
+    uint32_t sub;
+    if (rng.chance(0.5)) {
+        sub = rng.range(4, 7);
+    } else {
+        sub = 0b011;   // C.SH slot with the reserved bit6 = 1
+    }
+    return (0b100u << 13) | (sub << 10) | ((rng.reg() & 0x7) << 7) |
+           (1u << 6) | ((rng.reg() & 0x7) << 2) | 0b00;
 }
 
 // C.ADDI4SPN with nzimm = 0 is reserved (includes the all-zero encoding)
@@ -426,12 +443,22 @@ inline uint32_t gen_c_shift_shamt5(RNG& rng) {
            ((rng.reg() & 0x1F) << 2) | 0b10;
 }
 
-// Quadrant 1 ALU group with funct1 = 1: C.SUBW/C.ADDW are RV64-only,
-// the rest is reserved
+// Quadrant 1 ALU group with funct1 = 1: the 6..5 = 00/01 slots are
+// C.SUBW/C.ADDW (RV64-only, reserved on RV32). The 6..5 = 10/11 slots
+// are Zcb's C.MUL and the unary group (valid), whose own reserved
+// sub-encodings are covered by gen_c_zcb_unary_reserved.
 inline uint32_t gen_c_alu_funct1(RNG& rng) {
     return (0b100u << 13) | (1u << 12) | (0b11u << 10) |
-           ((rng.reg() & 0x7) << 7) | (rng.range(0, 3) << 5) |
+           ((rng.reg() & 0x7) << 7) | (rng.range(0, 1) << 5) |
            ((rng.reg() & 0x7) << 2) | 0b01;
+}
+
+// Quadrant 1 Zcb unary group (funct3 = 100, 12..10 = 111, 6..5 = 11):
+// 4..2 = 100 is C.ZEXT.W (RV64-only), 110/111 are reserved.
+inline uint32_t gen_c_zcb_unary_reserved(RNG& rng) {
+    static const uint32_t sub[] = {0b100, 0b110, 0b111};
+    return (0b100u << 13) | (0b111u << 10) | ((rng.reg() & 0x7) << 7) |
+           (0b11u << 5) | (rng.choice(sub) << 2) | 0b01;
 }
 
 // C.LUI (rd != x0, rd != x2) with nzimm = 0 is reserved
@@ -446,10 +473,46 @@ inline uint32_t gen_c_addi16sp_zero(RNG&) {
     return 0x6101;
 }
 
-// Quadrant 2: funct3 = 001 (C.FLDSP, RV64) and 101 (C.LDSP, RV64)
+// Quadrant 2: funct3 = 001 (C.FLDSP) belongs to the D extension and is
+// reserved on this D-less model. funct3 = 101 (C.FSDSP with D, hence
+// the Zcd conflict) hosts Zcmp/Zcmt here: its reserved sub-encodings
+// are covered by the gen_c_zcmp_* classes below.
 inline uint32_t gen_c_quad2_bad_funct3(RNG& rng) {
-    static const uint32_t f3[] = {0b001, 0b101};
-    return (rng.choice(f3) << 13) | (rng.bits32() & 0x1FFC) | 0b10;
+    return (0b001u << 13) | (rng.bits32() & 0x1FFC) | 0b10;
+}
+
+// Quadrant 2, funct3 = 101: slots not allocated by Zcmp/Zcmt —
+// 12..10 = 001/010/100/101, and 12..8 = 11001/11011/11101/11111.
+inline uint32_t gen_c_zcmp_bad_slot(RNG& rng) {
+    if (rng.chance(0.5)) {
+        static const uint32_t sub[] = {0b001, 0b010, 0b100, 0b101};
+        return (0b101u << 13) | (rng.choice(sub) << 10) |
+               (rng.bits32() & 0x3FC) | 0b10;
+    }
+    static const uint32_t slot[] = {0b11001, 0b11011, 0b11101, 0b11111};
+    return (0b101u << 13) | (rng.choice(slot) << 8) |
+           (rng.bits32() & 0xFC) | 0b10;
+}
+
+// Zcmp push/pop family with rlist < 4 (reserved for future EABI variants)
+inline uint32_t gen_c_zcmp_rlist_reserved(RNG& rng) {
+    static const uint32_t slot[] = {0b11000, 0b11010, 0b11100, 0b11110};
+    return (0b101u << 13) | (rng.choice(slot) << 8) |
+           (rng.range(0, 3) << 4) | (rng.range(0, 3) << 2) | 0b10;
+}
+
+// Zcmp move group with 6..5 = 00/10 (reserved)
+inline uint32_t gen_c_zcmp_mv_bad_funct2(RNG& rng) {
+    return (0b101u << 13) | (0b011u << 10) | ((rng.reg() & 0x7) << 7) |
+           ((rng.chance(0.5) ? 0b00u : 0b10u) << 5) |
+           ((rng.reg() & 0x7) << 2) | 0b10;
+}
+
+// CM.MVSA01 with r1s' == r2s' is a reserved encoding
+inline uint32_t gen_c_zcmp_mvsa01_same(RNG& rng) {
+    uint32_t r = rng.reg() & 0x7;
+    return (0b101u << 13) | (0b011u << 10) | (r << 7) |
+           (0b01u << 5) | (r << 2) | 0b10;
 }
 
 // ============================================================================
@@ -473,7 +536,7 @@ namespace class_idx {
                      SYSTEM_F3_4 = 12, CSR_ADDR = 13;
     constexpr size_t FP_FIRST = 14, FP_LAST = 25;
     constexpr size_t AMO_F3 = 26, AMO_F5 = 27, LR = 28;
-    constexpr size_t C_FIRST = 29, C_LAST = 37;
+    constexpr size_t C_FIRST = 29, C_LAST = 43;
 }
 
 // Named class-group masks
@@ -484,7 +547,7 @@ namespace groups {
     constexpr uint64_t CSR        = bit(13);
     constexpr uint64_t FP         = 0xFFFull << 14;   // classes 14-25
     constexpr uint64_t AMO        = 0x7ull << 26;     // classes 26-28
-    constexpr uint64_t COMPRESSED = 0x1FFull << 29;   // classes 29-37
+    constexpr uint64_t COMPRESSED = 0x7FFFull << 29;  // classes 29-43
     constexpr uint64_t ALL        = ~0ull;
 }
 
@@ -528,6 +591,12 @@ inline const ClassInfo* classes(size_t& count) {
         {"C.LUI nzimm=0",             gen_c_lui_zero,             true},
         {"C.ADDI16SP nzimm=0",        gen_c_addi16sp_zero,        true},
         {"C quad2 RV64 funct3",       gen_c_quad2_bad_funct3,     true},
+        {"Zcb quad0 reserved slot",   gen_c_zcb_quad0_reserved,   true},
+        {"Zcb unary reserved (RV64)", gen_c_zcb_unary_reserved,   true},
+        {"Zcmp/Zcmt reserved slot",   gen_c_zcmp_bad_slot,        true},
+        {"Zcmp rlist < 4",            gen_c_zcmp_rlist_reserved,  true},
+        {"Zcmp mv bad funct2",        gen_c_zcmp_mv_bad_funct2,   true},
+        {"CM.MVSA01 r1s'=r2s'",       gen_c_zcmp_mvsa01_same,     true},
     };
     count = sizeof(table) / sizeof(table[0]);
     return table;
