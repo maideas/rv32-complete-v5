@@ -1,8 +1,8 @@
 # RV32 RISC-V Reference Model
 
 A header-only C++17 reference (golden) model of a 32-bit RISC-V hart,
-covering **RV32IMAFC** plus the **Zicsr, Zifencei, Zba, Zbb, Zbs and
-Zicond** extensions. It implements the privileged architecture (machine
+covering **RV32IMAFC** plus the **Zicsr, Zifencei, Zba, Zbb, Zbs,
+Zicond, Zcb, Zcmp and Zcmt** extensions. It implements the privileged architecture (machine
 mode with optional supervisor and user modes, trap delegation, M- and
 S-mode interrupts, MRET/SRET) and is intended as a bit-accurate
 executable specification for RTL verification, toolchain experiments and
@@ -45,6 +45,9 @@ the directory to your include path and `#include "riscv_cpu.hpp"`.
 | **Zbb** | ANDN, ORN, XNOR, CLZ, CTZ, CPOP, MAX, MAXU, MIN, MINU, SEXT.B, SEXT.H, ZEXT.H, ROL, ROR, RORI, ORC.B, REV8. |
 | **Zbs** | BSET, BSETI, BCLR, BCLRI, BINV, BINVI, BEXT, BEXTI. |
 | **Zicond** | CZERO.EQZ, CZERO.NEZ. |
+| **Zcb** | C.LBU, C.LHU, C.LH, C.SB, C.SH, C.ZEXT.B, C.SEXT.B, C.ZEXT.H, C.SEXT.H, C.NOT, C.MUL (requires C; C.MUL gated on M, C.SEXT.B/C.ZEXT.H/C.SEXT.H gated on Zbb per the spec). |
+| **Zcmp** | CM.PUSH, CM.POP, CM.POPRETZ, CM.POPRET, CM.MVSA01, CM.MVA01S (compressed prologues/epilogues; a mid-sequence fault re-executes the whole instruction, the sp/a0/ret commit happens only on fault-free completion). |
+| **Zcmt** | CM.JT, CM.JALT (compressed table jumps via the `jvt` CSR; the table-entry read is an implicit instruction fetch with the spec-defined fault contract). |
 
 ### Privileged architecture
 
@@ -73,6 +76,7 @@ the directory to your include path and `#include "riscv_cpu.hpp"`.
   `cycle`/`instret` shadows; `time` aliases `mcycle`), delegation and
   counter enables (`mcounteren`/`scounteren`), `sstatus`/`sie`/`sip` as
   subsets of their M-mode counterparts, `satp` (stored; no translation),
+  the Zcmt `jvt` CSR (WARL: 64-byte-aligned base, mode hardwired to 0),
   `misa` reflecting the configured extensions, and the floating-point CSRs
   (`fflags`/`frm` as aliases into a single `fcsr` cell). WARL fields are
   legalized on write; reserved/illegal encodings trap.
@@ -119,6 +123,10 @@ the directory to your include path and `#include "riscv_cpu.hpp"`.
 | `riscv_zbb.hpp` | Zbb bit-manipulation: logic-with-negate, min/max, clz/ctz/cpop, rotations, sign/zero extension, byte swaps, orc.b, rev8. |
 | `riscv_zbs.hpp` | Zbs bit-manipulation: single-bit set/clear/invert/extract, register and immediate forms. |
 | `riscv_zicond.hpp` | Zicond: conditional-zero instructions (CZERO.EQZ/CZERO.NEZ) for branchless selection. |
+| `riscv_zcb.hpp` | Zcb: additional compressed loads/stores and unary ops (C.MUL gated on M, C.SEXT.B/C.ZEXT.H/C.SEXT.H gated on Zbb). |
+| `riscv_zcmp.hpp` | Zcmp: compressed prologue/epilogue (push/pop/popret(z), mvsa01, mva01s). |
+| `riscv_zcmt.hpp` | Zcmt: compressed table jumps (cm.jt/cm.jalt) via the `jvt` CSR. |
+| `riscv_opcode_classify.hpp` | `OpcodeClassifier`: one `opcode_is_<ext>()` predicate per extension, delegating to the decoders so classification matches decoder strictness. |
 
 ### Test stimulus generators (one per extension)
 
@@ -136,7 +144,8 @@ fallback to the enabled set:
 `riscv_rv32i_opgen.hpp`, `riscv_rv32m_opgen.hpp`, `riscv_rv32a_opgen.hpp`,
 `riscv_rv32c_opgen.hpp`, `riscv_rv32f_opgen.hpp`, `riscv_rv32fc_opgen.hpp`,
 `riscv_zicsr_opgen.hpp`, `riscv_zifencei_opgen.hpp`, `riscv_zba_opgen.hpp`,
-`riscv_zbb_opgen.hpp`, `riscv_zbs_opgen.hpp`, `riscv_zicond_opgen.hpp`.
+`riscv_zbb_opgen.hpp`, `riscv_zbs_opgen.hpp`, `riscv_zicond_opgen.hpp`,
+`riscv_zcb_opgen.hpp`, `riscv_zcmp_opgen.hpp`, `riscv_zcmt_opgen.hpp`.
 Notes: the Zicsr generator targets only existing CSRs — its CSR pools
 grow when `set_s_mode()`/`set_u_mode()` are enabled to match the CPU
 configuration (keeping stimulus trap-free); the Zifencei generator
@@ -298,6 +307,7 @@ cpu.set_supervisor_timer_interrupt(true);       // STI (needs S-mode)
 | `enable_m/a/f/c_extension` | `true` | Enable the corresponding ISA extension |
 | `enable_zicsr` / `enable_zifencei` | `true` | CSR instructions / FENCE.I |
 | `enable_zba` / `enable_zbb` / `enable_zbs` / `enable_zicond` | `true` | Bit-manipulation / conditional-zero extensions |
+| `enable_zcb` / `enable_zcmp` / `enable_zcmt` | `true` | Zc code-size extensions (require C; Zcb ops gated on M/Zbb, Zcmt adds the `jvt` CSR) |
 | `enable_s_mode` / `enable_u_mode` | `false` | Add Supervisor / User privilege modes (sets `misa.S`/`misa.U`) |
 | `allow_misaligned_data` | `false` | `false`: misaligned data accesses trap |
 | `reset_vector` | `0` | Initial PC |
@@ -356,7 +366,7 @@ stream regardless of any mask-related API calls you don't make.
 | RV32F | `generate_load_store()` / `generate_arithmetic()` / `generate_fma()` / `generate_conversion()` / `generate_compare()` / `generate_sign_inject()` / `generate_no_memory()` |
 | Zicsr | `set_s_mode(b)` / `set_u_mode(b)` — grow the CSR address pools (`medeleg`/`mideleg`, supervisor CSRs) to match the CPU configuration so stimulus stays trap-free |
 | Zifencei | `set_standard_only(false)` — also randomize the spec-ignored rd/rs1/imm fields of FENCE.I (default: canonical encoding only) |
-| RV32FC, M, Zba, Zbb, Zbs, Zicond | the common API only (type tables are small) |
+| RV32FC, M, Zba, Zbb, Zbs, Zicond, Zcb, Zcmp, Zcmt | the common API only (type tables are small) |
 
 ### Restricting stimulus: enable masks and groups
 
@@ -409,7 +419,9 @@ Named group constants per generator:
 | Zba | `SHADD`, `ALL` |
 | Zbb | `LOGIC_NEG`, `COUNT_OPS`, `MINMAX`, `EXTEND`, `ROTATE`, `BYTE_OPS`, `ALL` |
 | Zbs | `SET`, `CLEAR`, `INVERT`, `EXTRACT`, `ALL` |
-| Zicond, Zifencei | `ALL` (per-type `enable()` still works) |
+| Zcb | `MEM`, `ALU`, `ALL` |
+| Zcmp | `PUSH_POP`, `MOVE`, `ALL` |
+| Zicond, Zifencei, Zcmt | `ALL` (per-type `enable()` still works) |
 
 ### Illegal-opcode stimulus
 

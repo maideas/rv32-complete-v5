@@ -55,6 +55,15 @@ masked to the implemented bits (`fflags`: 0x1F, `frm`: 0x7,
 after every FP instruction, so accrued flags and rounding mode are
 architecturally visible.
 
+### User jump-table CSR (Zcmt extension)
+
+| Address | Name | Access | Description |
+|---|---|---|---|
+| 0x017 | `jvt` | URW | Jump vector table base for the Zcmt table jumps (`cm.jt`/`cm.jalt`). WARL: writes are legalized to `value & ~0x3F` (base kept 64-byte aligned, mode hardwired to 0). |
+
+`jvt` exists only when the Zcmt extension is enabled
+(`CPUConfig::enable_zcmt`); it resets to 0.
+
 ### User counter shadows (read-only)
 
 | Address | Name | Access | Description |

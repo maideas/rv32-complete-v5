@@ -105,7 +105,7 @@ struct CPUExecResult {
 };
 
 // ============================================================================
-// RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond CPU
+// RV32IMAFC_Zicsr_Zifencei_Zba_Zbb_Zbs_Zicond_Zcb_Zcmp_Zcmt CPU
 // ============================================================================
 
 class CPU {
