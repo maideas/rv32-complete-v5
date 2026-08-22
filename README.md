@@ -75,7 +75,8 @@ the directory to your include path and `#include "riscv_cpu.hpp"`.
   trap setup and handling, counters (`mcycle`/`minstret` with read-only
   `cycle`/`instret` shadows; `time` aliases `mcycle`), delegation and
   counter enables (`mcounteren`/`scounteren`), `sstatus`/`sie`/`sip` as
-  subsets of their M-mode counterparts, `satp` (stored; no translation),
+  subsets of their M-mode counterparts, `satp` (Bare-only WARL: Sv32
+  writes are ignored entirely per spec; no translation),
   the Zcmt `jvt` CSR (WARL: 64-byte-aligned base, mode hardwired to 0),
   `misa` reflecting the configured extensions, and the floating-point CSRs
   (`fflags`/`frm` as aliases into a single `fcsr` cell). WARL fields are
@@ -83,8 +84,10 @@ the directory to your include path and `#include "riscv_cpu.hpp"`.
 
 ### Deliberately not implemented
 
-- **Sv32 virtual memory / MMU** — `satp` values are stored but do not
-  affect address translation; all accesses are physical.
+- **Sv32 virtual memory / MMU** — no address translation; all accesses
+  are physical. `satp` supports only MODE=Bare: writes with MODE=Sv32
+  are ignored in their entirety per privileged spec v1.12, so MODE
+  always reads 0 and WARL discovery never reports Sv32.
 - **PMP** — no `pmpcfg*`/`pmpaddr*` CSRs.
 - **U-mode trap delegation** (`sedeleg`/`sideleg`) — traps from U-mode go
   to M or S.

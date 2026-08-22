@@ -133,7 +133,7 @@ exception. M-mode reads are always allowed.
 | 0x142 | `scause` | S-mode trap cause |
 | 0x143 | `stval` | S-mode trap value |
 | 0x144 | `sip` | `mip` restricted to the bits delegated in `mideleg`; writable subset further restricted to SSIP |
-| 0x180 | `satp` | Address-translation register. MODE (bit 31): 0=Bare, 1=Sv32 — other values legalized to Bare (WARL). Values are **stored but unused**: the model has no MMU, all accesses are physical |
+| 0x180 | `satp` | Address-translation register. Only MODE=Bare (bit 31 = 0) is supported — the model has no MMU. Writes with MODE=Sv32 are ignored **in their entirety** per privileged spec v1.12 (“the entire write has no effect; no fields in `satp` are modified”), so MODE always reads 0 and the hart never advertises Sv32. MODE=Bare writes store ASID/PPN (spec-UNSPECIFIED effect; stored but unused), all accesses are physical |
 
 ## `mstatus` field reference
 
@@ -257,4 +257,5 @@ reset (they re-legalize `mstatus`, the `mepc` mask and `misa`).
 - **`pmpcfg*`/`pmpaddr*`** — no physical memory protection.
 - **Hypervisor CSRs**, **debug CSRs**, **performance `mhpmevent*`/
   `mhpmcounter*`** — out of scope for this model.
-- **`satp` translation effects** — stored, but there is no MMU.
+- **`satp` translation effects** — no MMU; only MODE=Bare is stored,
+  Sv32 (MODE=1) writes are ignored entirely per spec.

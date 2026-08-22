@@ -562,9 +562,17 @@ public:
                 csrs[csr_addr::SSCRATCH] = value;
                 break;
             case csr_addr::SATP: {
-                uint32_t mode = value >> 31;
-                if (mode > 1) mode = 0;     // Bare or Sv32 only
-                csrs[csr_addr::SATP] = (value & 0x7FFFFFFFu) | (mode << 31);
+                // No MMU is implemented: only MODE=Bare (bit 31 = 0) is a
+                // supported MODE. Per privileged spec v1.12 (satp): "if satp
+                // is written with an unsupported MODE, the entire write has
+                // no effect; no fields in satp are modified." An Sv32
+                // (MODE=1) write is therefore rejected in its entirety, so
+                // the hart never advertises Sv32. For MODE=Bare writes the
+                // effect of the remaining fields is UNSPECIFIED; storing
+                // them is one legal choice.
+                if ((value >> 31) == 0) {
+                    csrs[csr_addr::SATP] = value;
+                }
                 break;
             }
             case csr_addr::SCOUNTEREN:

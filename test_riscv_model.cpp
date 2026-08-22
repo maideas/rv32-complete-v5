@@ -2602,6 +2602,48 @@ static void test_supervisor_user_mode() {
     }
 
     {
+        TEST("satp WARL: Sv32 (MODE=1) writes are ignored entirely (no MMU)");
+        auto sys = make_sys(4096, su_cfg);
+        enter_mode(sys, PrivilegeLevel::SUPERVISOR, 0x100u);
+
+        // WARL discovery: write all ones, read back. The model implements
+        // no translation, so MODE=Sv32 is an unsupported MODE and per
+        // privileged spec v1.12 the entire write has no effect: MODE must
+        // read back 0 (the hart must not advertise Sv32).
+        sys.cpu.regs.write(5, 0xFFFFFFFFu);
+        sys.memory.write32(sys.cpu.pc,
+                           zicsr::encode::csrw(zicsr::csr_addr::SATP, 5));
+        CHECK(!sys.step().trap);
+        sys.memory.write32(sys.cpu.pc,
+                           zicsr::encode::csrr(6, zicsr::csr_addr::SATP));
+        CHECK(!sys.step().trap);
+        CHECK_EQ(sys.cpu.regs.read(6), 0u);
+
+        // MODE=Bare writes store the remaining fields (their effect is
+        // UNSPECIFIED by the spec; storing is one legal choice).
+        sys.cpu.regs.write(5, 0x00048231u);   // ASID/PPN pattern, MODE=0
+        sys.memory.write32(sys.cpu.pc,
+                           zicsr::encode::csrw(zicsr::csr_addr::SATP, 5));
+        CHECK(!sys.step().trap);
+        sys.memory.write32(sys.cpu.pc,
+                           zicsr::encode::csrr(6, zicsr::csr_addr::SATP));
+        CHECK(!sys.step().trap);
+        CHECK_EQ(sys.cpu.regs.read(6), 0x00048231u);
+
+        // An Sv32 write must not modify ANY field (no partial
+        // legalization to Bare): ASID/PPN keep their previous values.
+        sys.cpu.regs.write(5, 0x8FFFFFFFu);
+        sys.memory.write32(sys.cpu.pc,
+                           zicsr::encode::csrw(zicsr::csr_addr::SATP, 5));
+        CHECK(!sys.step().trap);
+        sys.memory.write32(sys.cpu.pc,
+                           zicsr::encode::csrr(6, zicsr::csr_addr::SATP));
+        CHECK(!sys.step().trap);
+        CHECK_EQ(sys.cpu.regs.read(6), 0x00048231u);
+        PASS();
+    }
+
+    {
         TEST("MRET is illegal outside M mode");
         auto sys = make_sys(4096, su_cfg);
         // U mode.
