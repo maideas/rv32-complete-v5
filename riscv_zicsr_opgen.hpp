@@ -64,17 +64,16 @@ inline uint32_t encode_csr(uint32_t csr, uint32_t rs1_or_uimm,
 
 class RNG {
     std::mt19937 gen;
-    bool s_mode = false;   // include supervisor CSRs in the pools
-    bool u_mode = false;   // include medeleg/mideleg (exist with S or U)
+    bool s_mode = false;      // include delegation & supervisor CSRs
+    bool u_mode = false;      // retained for API compatibility
+    bool f_ext = true;        // include fflags/frm/fcsr
+    bool zcmt_ext = true;     // include jvt CSR
 
     // CSR pools mirroring the model's implemented set.
     // Machine-mode read/write CSRs that always exist:
     static constexpr uint32_t WR_BASE[] = {
-        0x001,  // fflags
-        0x002,  // frm
-        0x003,  // fcsr
-        0x017,  // jvt (Zcmt; WARL, mode hardwired to 0)
         0x300,  // mstatus
+        0x301,  // misa (MRW, WARL write-ignore)
         0x304,  // mie
         0x305,  // mtvec
         0x306,  // mcounteren
@@ -91,7 +90,17 @@ class RNG {
         0xB80,  // mcycleh
         0xB82,  // minstreth
     };
-    // Delegation CSRs: exist when S- or U-mode is implemented.
+    // Floating-point CSRs: exist when F is enabled.
+    static constexpr uint32_t WR_FP[] = {
+        0x001,  // fflags
+        0x002,  // frm
+        0x003,  // fcsr
+    };
+    // Zcmt CSR: exists when Zcmt is enabled.
+    static constexpr uint32_t WR_ZCMT[] = {
+        0x017,  // jvt (WARL, mode hardwired to 0)
+    };
+    // Delegation CSRs: exist when S-mode is implemented.
     static constexpr uint32_t WR_DELEG[] = {
         0x302,  // medeleg
         0x303,  // mideleg
@@ -104,6 +113,7 @@ class RNG {
         0x104,  // sie
         0x105,  // stvec
         0x106,  // scounteren
+        0x10A,  // senvcfg (WARL zero, writes legal)
         0x140,  // sscratch
         0x141,  // sepc
         0x142,  // scause
@@ -124,7 +134,6 @@ class RNG {
         0xF13,  // mimpid
         0xF14,  // mhartid
         0xF15,  // mconfigptr
-        0x301,  // misa (writes ignored, but reads fine)
     };
 
     template<size_t N>
@@ -138,7 +147,9 @@ public:
     void seed(uint32_t s) { gen.seed(s); }
 
     void set_s_mode(bool enabled) { s_mode = enabled; }
-    void set_u_mode(bool enabled) { u_mode = enabled; }
+    void set_u_mode(bool enabled) { u_mode = enabled; (void)u_mode; }
+    void set_f_extension(bool enabled) { f_ext = enabled; }
+    void set_zcmt(bool enabled) { zcmt_ext = enabled; }
 
     uint32_t reg() {
         return std::uniform_int_distribution<uint32_t>(0, 31)(gen);
@@ -158,13 +169,18 @@ public:
 
     // A read/write CSR implemented by the reference model
     uint32_t writable_csr() {
-        uint32_t n_base = sizeof(WR_BASE) / sizeof(WR_BASE[0]);
-        uint32_t n_deleg = (s_mode || u_mode)
-                           ? sizeof(WR_DELEG) / sizeof(WR_DELEG[0]) : 0;
+        uint32_t n_base  = sizeof(WR_BASE) / sizeof(WR_BASE[0]);
+        uint32_t n_fp    = f_ext ? sizeof(WR_FP) / sizeof(WR_FP[0]) : 0;
+        uint32_t n_zcmt  = zcmt_ext ? sizeof(WR_ZCMT) / sizeof(WR_ZCMT[0]) : 0;
+        uint32_t n_deleg = s_mode ? sizeof(WR_DELEG) / sizeof(WR_DELEG[0]) : 0;
         uint32_t n_smode = s_mode ? sizeof(WR_SMODE) / sizeof(WR_SMODE[0]) : 0;
-        uint32_t idx = range(0, n_base + n_deleg + n_smode - 1);
+        uint32_t idx = range(0, n_base + n_fp + n_zcmt + n_deleg + n_smode - 1);
         if (idx < n_base) return WR_BASE[idx];
         idx -= n_base;
+        if (idx < n_fp) return WR_FP[idx];
+        idx -= n_fp;
+        if (idx < n_zcmt) return WR_ZCMT[idx];
+        idx -= n_zcmt;
         if (idx < n_deleg) return WR_DELEG[idx];
         idx -= n_deleg;
         return WR_SMODE[idx];
@@ -267,16 +283,18 @@ private:
     };
     
     static constexpr size_t NUM_INSTR_TYPES = static_cast<size_t>(InstrType::COUNT);
+    static constexpr uint64_t VALID_MASK = (1ull << NUM_INSTR_TYPES) - 1;
     
 public:
     explicit OpcodeGenerator(uint32_t seed = std::random_device{}()) : rng(seed) {}
 
     void seed(uint32_t s) { rng.seed(s); }
 
-    // Include medeleg/mideleg and the supervisor CSRs in the generated
-    // stimulus (match this to the CPU configuration to stay trap-free).
+    // Configure optional CSR pools to match the CPU configuration.
     void set_s_mode(bool enabled) { rng.set_s_mode(enabled); }
     void set_u_mode(bool enabled) { rng.set_u_mode(enabled); }
+    void set_f_extension(bool enabled) { rng.set_f_extension(enabled); }
+    void set_zcmt(bool enabled) { rng.set_zcmt(enabled); }
 
     // Enable-mask configuration (see rv32i opgen); default ALL is
     // seed-stable, an empty mask is legalized back to ALL.
@@ -295,8 +313,9 @@ public:
     
     // Generate a random CSR instruction, uniformly over the ENABLED forms
     uint32_t generate_random() {
-        uint64_t m = enabled_ ? enabled_ : groups::ALL;
-        if (m == groups::ALL) {
+        uint64_t m = enabled_ & VALID_MASK;
+        if (m == 0) m = VALID_MASK;
+        if (m == VALID_MASK) {
             size_t idx = rng.range(0, NUM_INSTR_TYPES - 1);
             return generators[idx](rng);
         }

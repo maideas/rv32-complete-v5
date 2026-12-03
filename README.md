@@ -19,8 +19,10 @@ runs warning- and UBSan-clean.
 ## Building and testing
 
 ```bash
-make test     # builds into build/ and runs the test suite
-make clean    # removes build/
+make test      # builds into build/ (-O0 + UBSan) and runs the test suite
+make test-opt  # builds with -O2 + ASan + UBSan and runs the test suite
+make test-all  # runs both test and test-opt
+make clean     # removes build/
 ```
 
 Toolchain: `g++ -std=c++17 -Wall -Wextra -Wpedantic -fsanitize=undefined`.
@@ -94,17 +96,19 @@ the directory to your include path and `#include "riscv_cpu.hpp"`.
 - **Hypervisor extension**, **Debug mode**, **N extension** (removed from
   the ratified spec).
 
-### Known approximations
+### Known approximations / scope limits
 
-- **RMM rounding** (round-to-nearest, ties to max magnitude) is
-  approximated with RNE for FP arithmetic, because host FPUs lack the
-  mode; the two differ only on exact ties. Integer conversions implement
-  all five rounding modes exactly. All NaN results are canonicalized to
-  `0x7FC00000`.
-- **`mstatus.FS`** is hardwired to Dirty (and `SD` set) when the F
-  extension is enabled — a legal WARL choice.
-- **`mstatush`/`menvcfg`/`menvcfgh`** are implemented as WARL all-zero
-  (little-endian, no environment-config features).
+- **`mstatush`/`menvcfg`/`menvcfgh`/`senvcfg`** are implemented as WARL
+  all-zero (little-endian, no environment-config features).
+- **Floating-point (`riscv_rv32f.hpp`)** uses a self-contained, portable
+  integer SoftFloat binary32 engine: all five rounding modes (including
+  RMM), IEEE 754-2008 after-rounding tininess, FMA pre-rounding negation
+  and `(0 * ∞) + qNaN -> NV`, and canonical NaN (`0x7FC00000`) are
+  bit-exact and independent of the host FPU and optimization level.
+- **`mstatus.FS`** is writable (`00`=Off, `01`=Initial, `10`=Clean,
+  `11`=Dirty, configurable reset via `CPUConfig::fs_reset`, default
+  Initial) with dynamic `SD` (`FS == 11`) and `FS == 00` trapping for
+  FP instructions and `fcsr`/`frm`/`fflags`.
 
 ## File overview
 
@@ -179,6 +183,7 @@ deliberately excluded — they are valid NOPs.
 | [c_lui_hint_encoding_0x6005.md](doc/c_lui_hint_encoding_0x6005.md) | Session log: decoding opcode 0x6005 as `c.lui x0, 1` and resolving a reference-model mismatch — per the ratified RVC spec (Table 16.3, page 111) it is a valid HINT that executes as a NOP, not an illegal instruction. |
 | [riscv_csr_reference.md](doc/riscv_csr_reference.md) | CSR reference: every implemented CSR, its purpose and read/write behavior, `mstatus` field semantics, and the exact CSR state changes on exceptions, interrupts, MRET/SRET and reset. |
 | [machine_mode_only_csrs.md](doc/machine_mode_only_csrs.md) | Which CSRs exist in a machine-mode-only RV32 hart: the mandatory set (trap setup/handling plus ID registers), configuration-conditional CSRs (counters, `menvcfg`, delegation, FP/JVT), and which address ranges must not exist. |
+| [zc_fetch_wait_state_amortization.md](doc/zc_fetch_wait_state_amortization.md) | Design notes on Zcb/Zcmp/Zcmt code-size extensions and amortizing instruction-fetch wait states. |
 | [riscv_s_and_u_modes_implementation.md](doc/riscv_s_and_u_modes_implementation.md) | Session log: plan and implementation of the S/U-mode support. |
 | [riscv_s_u_mode_review_fixes_and_tests.md](doc/riscv_s_u_mode_review_fixes_and_tests.md) | Session log: review, spec fixes and test expansion for the S/U-mode work. |
 | [rv32_model_review_spec_fixes_and_opgen_tooling.md](doc/rv32_model_review_spec_fixes_and_opgen_tooling.md) | Session log: full-model review (seven spec fixes found and fixed), and the stimulus-tooling build-out — illegal-opcode generator, HINT generators, opgen coverage audits, and per-group enable masks. |
@@ -312,8 +317,9 @@ cpu.set_supervisor_timer_interrupt(true);       // STI (needs S-mode)
 | `enable_zicsr` / `enable_zifencei` | `true` | CSR instructions / FENCE.I |
 | `enable_zba` / `enable_zbb` / `enable_zbs` / `enable_zicond` | `true` | Bit-manipulation / conditional-zero extensions |
 | `enable_zcb` / `enable_zcmp` / `enable_zcmt` | `true` | Zc code-size extensions (require C; Zcb ops gated on M/Zbb, Zcmt adds the `jvt` CSR) |
-| `enable_s_mode` / `enable_u_mode` | `false` | Add Supervisor / User privilege modes (sets `misa.S`/`misa.U`) |
+| `enable_s_mode` / `enable_u_mode` | `false` | Add Supervisor / User privilege modes (S-mode implies U-mode; sets `misa.S`/`misa.U`) |
 | `allow_misaligned_data` | `false` | `false`: misaligned data accesses trap |
+| `fs_reset` | `1` | Initial `mstatus.FS` when F is enabled (`0`=Off, `1`=Initial, `2`=Clean, `3`=Dirty) |
 | `reset_vector` | `0` | Initial PC |
 | `mtvec_reset` | `0` | Initial `mtvec` |
 
@@ -368,7 +374,7 @@ stream regardless of any mask-related API calls you don't make.
 | RV32C | `generate_hint()` / `generate_hint(HintType)` — compressed HINTs (valid NOPs: `c.addi x0`, `c.lui x0`, shift-by-zero forms, ...); `generate_mixed(p_hint)` — blend HINTs into the canonical stream at a given rate |
 | RV32A | `generate_lr()` / `generate_sc()` / `generate_amo()` / `generate_amo_arithmetic()` / `generate_amo_logical()` / `generate_acquire()` / `generate_release()` / `generate_seq_cst()` / `generate_with_ordering(type, aq, rl)` |
 | RV32F | `generate_load_store()` / `generate_arithmetic()` / `generate_fma()` / `generate_conversion()` / `generate_compare()` / `generate_sign_inject()` / `generate_no_memory()` |
-| Zicsr | `set_s_mode(b)` / `set_u_mode(b)` — grow the CSR address pools (`medeleg`/`mideleg`, supervisor CSRs) to match the CPU configuration so stimulus stays trap-free |
+| Zicsr | `set_s_mode(b)` / `set_u_mode(b)` / `set_f_extension(b)` / `set_zcmt(b)` — match the CSR address pools (`medeleg`/`mideleg`, supervisor CSRs incl. `senvcfg`, FP CSRs, `jvt`) to the CPU configuration so stimulus stays trap-free |
 | Zifencei | `set_standard_only(false)` — also randomize the spec-ignored rd/rs1/imm fields of FENCE.I (default: canonical encoding only) |
 | RV32FC, M, Zba, Zbb, Zbs, Zicond, Zcb, Zcmp, Zcmt | the common API only (type tables are small) |
 
@@ -376,7 +382,7 @@ stream regardless of any mask-related API calls you don't make.
 
 Every generator carries a 64-bit **enable mask** with one bit per
 instruction type (for RV32C, bits 0–26 are the canonical types and
-bits 27–35 the HINT families). Use it during bring-up (generate only
+bits 27–36 the 10 HINT families). Use it during bring-up (generate only
 what the implementation already supports) or debugging (focus on a few
 groups):
 
@@ -552,10 +558,11 @@ maturity.
   the model's legalizations are documented in
   [riscv_csr_reference.md](doc/riscv_csr_reference.md) — match the RTL
   to them or exclude these fields from comparison.
-- **Floating point**: arithmetic is bit-exact via the host FPU
-  (RNE/RTZ/RDN/RUP, fused FMA), except RMM which is approximated with
-  RNE (differs only on exact ties). If your RTL FPU is not yet
-  IEEE-exact, compare integer results and fflags selectively rather
+- **Floating point**: all arithmetic, FMA, sqrt, comparisons, min/max,
+  and conversions use a portable, bit-exact integer IEEE 754-2008
+  binary32 SoftFloat engine across all five rounding modes (including
+  RMM) with after-rounding tininess detection. If your RTL FPU is not
+  yet IEEE-exact, compare integer results and fflags selectively rather
   than raw f-register bits.
 - **Delivery mechanisms**: with Verilator, link the headers directly
   into the C++ harness. With event-driven simulators, wrap the model in

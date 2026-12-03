@@ -44,7 +44,7 @@ public:
 // Instruction Encoders
 // ============================================================================
 
-// CM.JT: 101 | 000 | index[4:0] | 00 | 10   (index 0-31)
+// CM.JT: 101 | 000 | 000 | index[4:0] | 10   (index 0-31)
 inline uint16_t gen_cm_jt(RNG& rng) {
     uint16_t instr = 0b10;
     instr |= (rng.range(0, 31) & 0x1F) << 2;
@@ -98,6 +98,7 @@ private:
     };
     
     static constexpr size_t NUM_INSTR_TYPES = static_cast<size_t>(InstrType::COUNT);
+    static constexpr uint64_t VALID_MASK = (1ull << NUM_INSTR_TYPES) - 1;
 
 public:
     explicit OpcodeGenerator(uint32_t seed = std::random_device{}()) : rng(seed) {}
@@ -121,8 +122,9 @@ public:
     
     // Generate a random Zcmt instruction, uniformly over the ENABLED types
     uint16_t generate_random() {
-        uint64_t m = enabled_ ? enabled_ : groups::ALL;
-        if (m == groups::ALL) {
+        uint64_t m = enabled_ & VALID_MASK;
+        if (m == 0) m = VALID_MASK;
+        if (m == VALID_MASK) {
             size_t idx = rng.range(0, NUM_INSTR_TYPES - 1);
             return generators[idx](rng);
         }

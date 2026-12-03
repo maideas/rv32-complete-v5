@@ -23,7 +23,7 @@ of `CPUConfig`.
 | 0x301   | `misa`      | MRW | Implemented ISA extensions (WARL; read gives the implemented extensions, writes may be partially ignored) |
 | 0x304   | `mie`       | MRW | Interrupt-enable bits |
 | 0x305   | `mtvec`     | MRW | Trap vector base and mode (direct or vectored) |
-| 0x310   | `mstatush`  | MRW | RV32-only upper half of `mstatus`; may be absent or hardwired to zero if no bits live there (the model implements it as a separate writable CSR) |
+| 0x310   | `mstatush`  | MRW | RV32-only upper half of `mstatus`; implemented as WARL all-zero (little-endian hart; writes ignored) |
 
 ### Machine trap handling
 
@@ -33,7 +33,7 @@ of `CPUConfig`.
 | 0x341   | `mepc`     | MRW | Trap return PC |
 | 0x342   | `mcause`   | MRW | Trap cause (exception code or interrupt bit + code) |
 | 0x343   | `mtval`    | MRW | Trap value (bad address, faulting instruction bits, or 0) |
-| 0x344   | `mip`      | MRW | Interrupt-pending bits; in an M-only hart only the machine bits are writable |
+| 0x344   | `mip`      | MRW | Interrupt-pending bits; in an M-only hart MSIP/MTIP/MEIP are all read-only in `mip` (driven via platform interrupt lines) |
 
 ### Machine information registers (read-only)
 
@@ -72,7 +72,7 @@ version:
 - **`menvcfg`/`menvcfgh` (0x30A/0x31A) and `mconfigptr` (0xF15).**
   Required from privilege spec 1.12 onward (RVA22 mandates them); on
   older implementations they don't exist. The model implements
-  `menvcfg`/`menvcfgh` (with only the FIOM field meaningful) and
+  `menvcfg`/`menvcfgh` as WARL all-zero (no envcfg features) and
   `mconfigptr` as read-only zero.
 - **`fflags`/`frm`/`fcsr` (0x001–0x003).** Present only if the F
   extension is implemented. In an M-only hart with F they are

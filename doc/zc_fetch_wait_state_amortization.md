@@ -57,12 +57,14 @@ composes with the earlier C + M + Zbb recommendation. Modeled in
 
 `CM.JT / CM.JALT` replace a 32-bit `JAL`/`JALR` with 16 bits, via a
 32/256-entry table in the `jvt` CSR (see the CSR reference in
-[riscv_csr_reference.md](riscv_csr_reference.md)). The table lookup is a
-**single data-side read** — place the table in zero-wait SRAM and it never
-touches the flash bus at all. Good for switch dispatch and common library
-stubs. Hardware cost: the `jvt` CSR (WARL: 64-byte-aligned base) plus one
-table-fetch stage in the jump path, whose implicit-fetch fault contract
-is modeled in [`riscv_zcmt.hpp`](../riscv_zcmt.hpp).
+[riscv_csr_reference.md](riscv_csr_reference.md)). Architecturally the
+table lookup is an **implicit instruction fetch** (execute permission
+required; `bus.fetch32` in the model) — placing the jump table in
+zero-wait SRAM avoids the wait-stated flash bus altogether. Good for
+switch dispatch and common library stubs. Hardware cost: the `jvt` CSR
+(WARL: 64-byte-aligned base) plus one table-fetch stage in the jump
+path, whose implicit-fetch fault contract is modeled in
+[`riscv_zcmt.hpp`](../riscv_zcmt.hpp).
 
 ### 4. Zcmop — currently a non-starter
 

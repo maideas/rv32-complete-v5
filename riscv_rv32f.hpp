@@ -40,24 +40,23 @@
  *   100 = RMM (Round to Nearest, ties to Max Magnitude)
  *   111 = DYN (Dynamic, use frm CSR)
  * 
- * Implementation notes (host-FP based model):
- *   - All arithmetic results that are NaN are canonicalized to 0x7FC00000
- *     as required by the RISC-V specification.
- *   - RNE/RTZ/RDN/RUP arithmetic is bit-exact via the host FPU (IEEE 754
- *     binary32 with single rounding; FMA uses fmaf). RMM arithmetic is
- *     approximated with RNE because hosts lack that mode; RMM differs from
- *     RNE only for exact ties of the infinitely precise result. Integer
- *     conversions implement all five rounding modes exactly.
- *   - The host rounding mode is saved and restored around each instruction.
+ * Implementation notes (bit-exact IEEE 754-2008 binary32 softfloat):
+ *   - All arithmetic, FMA, sqrt, comparisons, min/max, and conversions are
+ *     implemented purely in portable integer arithmetic (no host FPU or
+ *     <cfenv> dependency), so results and exception flags are identical
+ *     across hosts, architectures, and optimization levels.
+ *   - All five RISC-V rounding modes (RNE, RTZ, RDN, RUP, RMM) are exact
+ *     for every instruction, including FMA and integer-to-float conversions.
+ *   - Underflow (UF) uses IEEE 754-2008 after-rounding tininess detection.
+ *   - FMA negates before rounding (FNMADD/FNMSUB) and raises NV on
+ *     (0 * inf) + qNaN per the RISC-V F specification.
+ *   - All arithmetic results that are NaN are canonicalized to 0x7FC00000.
  ******************************************************************************/
 
 #ifndef RISCV_RV32F_HPP
 #define RISCV_RV32F_HPP
 
 #include "riscv_common.hpp"
-#include <cmath>
-#include <cfenv>
-#include <limits>
 #include <cstring>
 
 namespace riscv {
@@ -221,11 +220,602 @@ inline uint32_t classify_float(float f) {
 
 // Canonical NaN
 inline float canonical_nan() {
-    uint32_t bits = 0x7FC00000;  // Quiet NaN
+    uint32_t bits = 0x7FC00000u;  // Quiet NaN
     float f;
     std::memcpy(&f, &bits, sizeof(f));
     return f;
 }
+
+// ============================================================================
+// Portable Bit-Exact IEEE 754-2008 Binary32 SoftFloat Engine
+// ============================================================================
+
+namespace softfloat {
+
+constexpr uint32_t CANONICAL_QNAN = 0x7FC00000u;
+constexpr uint32_t POS_INF        = 0x7F800000u;
+constexpr uint32_t NEG_INF        = 0xFF800000u;
+constexpr uint32_t POS_ZERO       = 0x00000000u;
+constexpr uint32_t NEG_ZERO       = 0x80000000u;
+
+inline bool is_nan(uint32_t u)  { return (u & 0x7FFFFFFFu) > 0x7F800000u; }
+inline bool is_snan(uint32_t u) { return is_nan(u) && ((u & 0x00400000u) == 0); }
+inline bool is_inf(uint32_t u)  { return (u & 0x7FFFFFFFu) == 0x7F800000u; }
+inline bool is_zero(uint32_t u) { return (u & 0x7FFFFFFFu) == 0u; }
+inline bool sign_of(uint32_t u) { return (u >> 31) != 0; }
+
+inline float bits_to_float(uint32_t bits) {
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline int clz32(uint32_t x) {
+    if (x == 0) return 32;
+    int n = 0;
+    if ((x & 0xFFFF0000u) == 0) { n += 16; x <<= 16; }
+    if ((x & 0xFF000000u) == 0) { n += 8;  x <<= 8;  }
+    if ((x & 0xF0000000u) == 0) { n += 4;  x <<= 4;  }
+    if ((x & 0xC0000000u) == 0) { n += 2;  x <<= 2;  }
+    if ((x & 0x80000000u) == 0) { n += 1; }
+    return n;
+}
+
+inline int clz64(uint64_t x) {
+    if (x == 0) return 64;
+    uint32_t hi = static_cast<uint32_t>(x >> 32);
+    return (hi != 0) ? clz32(hi) : (32 + clz32(static_cast<uint32_t>(x)));
+}
+
+inline uint32_t shift_right_jam32(uint32_t a, int dist) {
+    if (dist <= 0) return a;
+    if (dist >= 32) return (a != 0) ? 1u : 0u;
+    return (a >> dist) | (((a << (32 - dist)) != 0) ? 1u : 0u);
+}
+
+inline uint64_t shift_right_jam64(uint64_t a, int dist) {
+    if (dist <= 0) return a;
+    if (dist >= 64) return (a != 0) ? 1ULL : 0ULL;
+    return (a >> dist) | (((a << (64 - dist)) != 0) ? 1ULL : 0ULL);
+}
+
+struct UnpackedF32 {
+    bool sign;
+    int32_t exp;    // biased exponent (normal: 1..254, subnormal: <= 0)
+    uint32_t sig;   // 24-bit normalized significand [0x00800000, 0x00FFFFFF]
+};
+
+inline UnpackedF32 unpack_finite_nonzero(uint32_t u) {
+    UnpackedF32 r;
+    r.sign = sign_of(u);
+    uint32_t raw_exp = (u >> 23) & 0xFFu;
+    uint32_t frac = u & 0x7FFFFFu;
+    if (raw_exp == 0) {
+        int shift = clz32(frac) - 8;  // places leading 1 at bit 23
+        r.sig = frac << shift;
+        r.exp = 1 - shift;
+    } else {
+        r.sig = 0x00800000u | frac;
+        r.exp = static_cast<int32_t>(raw_exp);
+    }
+    return r;
+}
+
+// Round and pack a normalized binary32 value:
+//   sig in [0x40000000, 0x7FFFFFFF] (bit 30 = implicit 1, [29:7] = 23 frac
+//   bits, [6:0] = 7 rounding/sticky bits with bit 6 = 0x40 half-ULP).
+//   biased_exp is the IEEE biased exponent (127 for [1.0, 2.0)).
+// Implements IEEE 754-2008 after-rounding tininess detection (RISC-V spec).
+inline uint32_t round_pack_f32(bool sign, int32_t biased_exp, uint32_t sig,
+                               RoundingMode rm, FFlags& flags) {
+    uint32_t round_inc;
+    switch (rm) {
+        case RoundingMode::RNE:
+        case RoundingMode::RMM:
+            round_inc = 0x40u;
+            break;
+        case RoundingMode::RTZ:
+            round_inc = 0x00u;
+            break;
+        case RoundingMode::RDN:
+            round_inc = sign ? 0x7Fu : 0x00u;
+            break;
+        case RoundingMode::RUP:
+            round_inc = sign ? 0x00u : 0x7Fu;
+            break;
+        default:
+            round_inc = 0x40u;
+            break;
+    }
+
+    uint32_t sign_bit = sign ? 0x80000000u : 0u;
+
+    // Subnormal / underflow region (|value| < 2^-126)
+    if (biased_exp <= 0) {
+        // After-rounding tininess: tiny iff the value rounded to 24 bits with
+        // unbounded exponent range still has magnitude < 2^-126.
+        bool is_tiny = (biased_exp < 0) || ((sig + round_inc) < 0x80000000u);
+        sig = shift_right_jam32(sig, 1 - biased_exp);
+        uint32_t round_bits = sig & 0x7Fu;
+        if (round_bits != 0) {
+            flags.NX = true;
+            if (is_tiny) flags.UF = true;
+        }
+        uint32_t rounded = (sig + round_inc) >> 7;
+        if (rm == RoundingMode::RNE && round_bits == 0x40u) {
+            rounded &= ~1u;
+        }
+        // rounded == 0 -> signed zero; 1..0x7FFFFF -> subnormal;
+        // 0x800000 -> min normal (exp=1, frac=0).
+        return sign_bit | rounded;
+    }
+
+    // Normal / overflow region
+    uint32_t round_bits = sig & 0x7Fu;
+    uint32_t rounded = (sig + round_inc) >> 7;
+    if (rm == RoundingMode::RNE && round_bits == 0x40u) {
+        rounded &= ~1u;
+    }
+    if (rounded >= 0x01000000u) {
+        rounded >>= 1;
+        biased_exp++;
+    }
+    if (biased_exp >= 0xFF) {
+        flags.OF = true;
+        flags.NX = true;
+        return sign_bit | ((round_inc == 0u) ? 0x7F7FFFFFu : POS_INF);
+    }
+    if (round_bits != 0) {
+        flags.NX = true;
+    }
+    return sign_bit | (static_cast<uint32_t>(biased_exp) << 23) | (rounded & 0x7FFFFFu);
+}
+
+inline uint32_t fadd_s(uint32_t a, uint32_t b, RoundingMode rm, FFlags& flags) {
+    if (is_nan(a) || is_nan(b)) {
+        if (is_snan(a) || is_snan(b)) flags.NV = true;
+        return CANONICAL_QNAN;
+    }
+    bool sa = sign_of(a), sb = sign_of(b);
+    if (is_inf(a) && is_inf(b)) {
+        if (sa != sb) { flags.NV = true; return CANONICAL_QNAN; }
+        return a;
+    }
+    if (is_inf(a)) return a;
+    if (is_inf(b)) return b;
+    if (is_zero(a) && is_zero(b)) {
+        if (sa == sb) return a;
+        return (rm == RoundingMode::RDN) ? NEG_ZERO : POS_ZERO;
+    }
+    if (is_zero(a)) return b;
+    if (is_zero(b)) return a;
+
+    UnpackedF32 ua = unpack_finite_nonzero(a);
+    UnpackedF32 ub = unpack_finite_nonzero(b);
+
+    // Order so |ua| >= |ub|
+    if (ua.exp < ub.exp || (ua.exp == ub.exp && ua.sig < ub.sig)) {
+        UnpackedF32 tmp = ua; ua = ub; ub = tmp;
+    }
+    int32_t diff = ua.exp - ub.exp;
+
+    if (ua.sign == ub.sign) {
+        uint64_t ma = static_cast<uint64_t>(ua.sig) << 7;
+        uint64_t mb = shift_right_jam64(static_cast<uint64_t>(ub.sig) << 7, diff);
+        uint64_t sum = ma + mb;
+        int32_t exp = ua.exp;
+        if (sum >= 0x80000000ULL) {
+            sum = shift_right_jam64(sum, 1);
+            exp++;
+        }
+        return round_pack_f32(ua.sign, exp, static_cast<uint32_t>(sum), rm, flags);
+    } else {
+        if (diff == 0 && ua.sig == ub.sig) {
+            return (rm == RoundingMode::RDN) ? NEG_ZERO : POS_ZERO;
+        }
+        // Align at bit 53 (30 extra bits below bit 23): for diff <= 29 the
+        // subtraction is exact; for diff >= 30, ub < 2^-29 * ua so ub is a
+        // single sticky bit at bit 0 while ua has bit 0 == 0.
+        uint64_t ma = static_cast<uint64_t>(ua.sig) << 30;
+        uint64_t mb = (diff <= 29)
+                      ? (static_cast<uint64_t>(ub.sig) << (30 - diff))
+                      : 1ULL;
+        uint64_t res = ma - mb;
+        int lz = clz64(res);
+        // Initial MSB of ma was bit 53 (lz = 10). Delta = (63 - lz) - 53 = 10 - lz.
+        int32_t exp = ua.exp + (10 - lz);
+        int rshift = 33 - lz;  // move MSB (63 - lz) to bit 30
+        uint32_t sig32;
+        if (rshift >= 0) {
+            sig32 = static_cast<uint32_t>(shift_right_jam64(res, rshift));
+        } else {
+            sig32 = static_cast<uint32_t>(res << (-rshift));
+        }
+        return round_pack_f32(ua.sign, exp, sig32, rm, flags);
+    }
+}
+
+inline uint32_t fsub_s(uint32_t a, uint32_t b, RoundingMode rm, FFlags& flags) {
+    return fadd_s(a, b ^ 0x80000000u, rm, flags);
+}
+
+inline uint32_t fmul_s(uint32_t a, uint32_t b, RoundingMode rm, FFlags& flags) {
+    if (is_nan(a) || is_nan(b)) {
+        if (is_snan(a) || is_snan(b)) flags.NV = true;
+        return CANONICAL_QNAN;
+    }
+    bool sign = sign_of(a) ^ sign_of(b);
+    uint32_t sign_bit = sign ? 0x80000000u : 0u;
+    if (is_inf(a)) {
+        if (is_zero(b)) { flags.NV = true; return CANONICAL_QNAN; }
+        return sign_bit | POS_INF;
+    }
+    if (is_inf(b)) {
+        if (is_zero(a)) { flags.NV = true; return CANONICAL_QNAN; }
+        return sign_bit | POS_INF;
+    }
+    if (is_zero(a) || is_zero(b)) return sign_bit;
+
+    UnpackedF32 ua = unpack_finite_nonzero(a);
+    UnpackedF32 ub = unpack_finite_nonzero(b);
+    int32_t exp = ua.exp + ub.exp - 127;
+    uint64_t prod = static_cast<uint64_t>(ua.sig) * static_cast<uint64_t>(ub.sig);
+    uint32_t sig;
+    if (prod & (1ULL << 47)) {
+        sig = static_cast<uint32_t>(shift_right_jam64(prod, 17));
+        exp++;
+    } else {
+        sig = static_cast<uint32_t>(shift_right_jam64(prod, 16));
+    }
+    return round_pack_f32(sign, exp, sig, rm, flags);
+}
+
+inline uint32_t fdiv_s(uint32_t a, uint32_t b, RoundingMode rm, FFlags& flags) {
+    if (is_nan(a) || is_nan(b)) {
+        if (is_snan(a) || is_snan(b)) flags.NV = true;
+        return CANONICAL_QNAN;
+    }
+    bool sign = sign_of(a) ^ sign_of(b);
+    uint32_t sign_bit = sign ? 0x80000000u : 0u;
+    if (is_inf(a)) {
+        if (is_inf(b)) { flags.NV = true; return CANONICAL_QNAN; }
+        return sign_bit | POS_INF;
+    }
+    if (is_inf(b)) return sign_bit;
+    if (is_zero(b)) {
+        if (is_zero(a)) { flags.NV = true; return CANONICAL_QNAN; }
+        flags.DZ = true;
+        return sign_bit | POS_INF;
+    }
+    if (is_zero(a)) return sign_bit;
+
+    UnpackedF32 ua = unpack_finite_nonzero(a);
+    UnpackedF32 ub = unpack_finite_nonzero(b);
+    int32_t exp = ua.exp - ub.exp + 127;
+    uint64_t sig_a = ua.sig;
+    uint64_t sig_b = ub.sig;
+    if (sig_a < sig_b) {
+        sig_a <<= 1;
+        exp--;
+    }
+    uint64_t num = sig_a << 30;
+    uint64_t q = num / sig_b;
+    uint64_t rem = num % sig_b;
+    if (rem != 0) q |= 1ULL;
+    return round_pack_f32(sign, exp, static_cast<uint32_t>(q), rm, flags);
+}
+
+inline uint32_t isqrt64(uint64_t n) {
+    uint64_t res = 0;
+    uint64_t bit = 1ULL << 62;
+    while (bit > n) bit >>= 2;
+    while (bit != 0) {
+        if (n >= res + bit) {
+            n -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return static_cast<uint32_t>(res);
+}
+
+inline uint32_t fsqrt_s(uint32_t a, RoundingMode rm, FFlags& flags) {
+    if (is_nan(a)) {
+        if (is_snan(a)) flags.NV = true;
+        return CANONICAL_QNAN;
+    }
+    if (is_zero(a)) return a;
+    if (sign_of(a)) {
+        flags.NV = true;
+        return CANONICAL_QNAN;
+    }
+    if (is_inf(a)) return POS_INF;
+
+    UnpackedF32 ua = unpack_finite_nonzero(a);
+    int32_t e = ua.exp - 127;
+    int32_t half_e = (e >= 0) ? (e / 2) : ((e - 1) / 2);
+    int32_t res_exp = half_e + 127;
+    int odd = e - half_e * 2;  // 0 or 1
+    uint64_t radicand = static_cast<uint64_t>(ua.sig) << (37 + odd);
+    uint32_t q = isqrt64(radicand);
+    if (static_cast<uint64_t>(q) * static_cast<uint64_t>(q) < radicand) {
+        q |= 1u;
+    }
+    return round_pack_f32(false, res_exp, q, rm, flags);
+}
+
+// Single-rounding fused multiply-add: (a * b) + c.
+// For FMSUB/FNMSUB/FNMADD, negate the operand sign bits before calling.
+inline uint32_t fma_s(uint32_t a, uint32_t b, uint32_t c,
+                      RoundingMode rm, FFlags& flags) {
+    bool ab_zero_inf = (is_zero(a) && is_inf(b)) || (is_inf(a) && is_zero(b));
+    if (is_nan(a) || is_nan(b) || is_nan(c)) {
+        // Per RISC-V F spec, (0 * inf) + qNaN must raise NV.
+        if (is_snan(a) || is_snan(b) || is_snan(c) || ab_zero_inf) {
+            flags.NV = true;
+        }
+        return CANONICAL_QNAN;
+    }
+    if (ab_zero_inf) {
+        flags.NV = true;
+        return CANONICAL_QNAN;
+    }
+    bool sign_p = sign_of(a) ^ sign_of(b);
+    bool sign_c = sign_of(c);
+    if (is_inf(a) || is_inf(b)) {
+        if (is_inf(c) && sign_c != sign_p) {
+            flags.NV = true;
+            return CANONICAL_QNAN;
+        }
+        return (sign_p ? 0x80000000u : 0u) | POS_INF;
+    }
+    if (is_inf(c)) return c;
+    if (is_zero(a) || is_zero(b)) {
+        if (is_zero(c)) {
+            if (sign_p == sign_c) return sign_p ? NEG_ZERO : POS_ZERO;
+            return (rm == RoundingMode::RDN) ? NEG_ZERO : POS_ZERO;
+        }
+        return c;
+    }
+    if (is_zero(c)) {
+        return fmul_s(a, b, rm, flags);
+    }
+
+    UnpackedF32 ua = unpack_finite_nonzero(a);
+    UnpackedF32 ub = unpack_finite_nonzero(b);
+    UnpackedF32 uc = unpack_finite_nonzero(c);
+
+    // Exact 48-bit normalized product (bit 47 == 1)
+    uint64_t prod = static_cast<uint64_t>(ua.sig) * static_cast<uint64_t>(ub.sig);
+    int32_t exp_p = ua.exp + ub.exp - 127;
+    if (prod & (1ULL << 47)) {
+        exp_p++;
+    } else {
+        prod <<= 1;
+    }
+    // Exact 48-bit normalized addend (bit 47 == 1)
+    uint64_t sc = static_cast<uint64_t>(uc.sig) << 24;
+    int32_t exp_c = uc.exp;
+
+    if (exp_p == exp_c && prod == sc && sign_p != sign_c) {
+        return (rm == RoundingMode::RDN) ? NEG_ZERO : POS_ZERO;
+    }
+
+    // Order so A >= B in magnitude
+    bool sign_A = sign_p, sign_B = sign_c;
+    int32_t exp_A = exp_p, exp_B = exp_c;
+    uint64_t sig_A = prod, sig_B = sc;
+    if (exp_A < exp_B || (exp_A == exp_B && sig_A < sig_B)) {
+        bool ts = sign_A; sign_A = sign_B; sign_B = ts;
+        int32_t te = exp_A; exp_A = exp_B; exp_B = te;
+        uint64_t tg = sig_A; sig_A = sig_B; sig_B = tg;
+    }
+
+    int32_t diff = exp_A - exp_B;
+    uint64_t a_hi = sig_A << 14;  // MSB at bit 61; 126 bits of total precision
+    uint64_t b_init = sig_B << 14;
+    uint64_t b_hi = 0, b_lo = 0;
+
+    if (diff == 0) {
+        b_hi = b_init;
+    } else if (diff < 64) {
+        b_hi = b_init >> diff;
+        b_lo = b_init << (64 - diff);
+    } else if (diff < 128) {
+        int s = diff - 64;
+        b_lo = (s == 0) ? b_init : shift_right_jam64(b_init, s);
+    } else {
+        b_lo = 1ULL;
+    }
+
+    uint64_t res_hi, res_lo;
+    if (sign_A == sign_B) {
+        res_hi = a_hi + b_hi;
+        res_lo = b_lo;  // a_lo == 0 so no carry from lo
+    } else {
+        uint64_t borrow = (b_lo != 0) ? 1ULL : 0ULL;
+        res_lo = 0ULL - b_lo;
+        res_hi = a_hi - b_hi - borrow;
+    }
+
+    // res_hi is mathematically guaranteed >= (1 << 13).
+    int lz = clz64(res_hi);
+    exp_A += (2 - lz);  // initial MSB was bit 61; current MSB is 63 - lz
+    int rshift = 33 - lz;
+    uint32_t sig32;
+    if (rshift > 0) {
+        sig32 = static_cast<uint32_t>(
+            shift_right_jam64(res_hi, rshift) | ((res_lo != 0) ? 1ULL : 0ULL));
+    } else if (rshift == 0) {
+        sig32 = static_cast<uint32_t>(res_hi) | ((res_lo != 0) ? 1u : 0u);
+    } else {
+        int lshift = -rshift;
+        uint64_t top = (res_hi << lshift) | (res_lo >> (64 - lshift));
+        uint64_t rem = res_lo << lshift;
+        sig32 = static_cast<uint32_t>(top) | ((rem != 0) ? 1u : 0u);
+    }
+    return round_pack_f32(sign_A, exp_A, sig32, rm, flags);
+}
+
+inline uint32_t fcvt_int_s(uint32_t a, bool is_signed,
+                           RoundingMode rm, FFlags& flags) {
+    if (is_nan(a)) {
+        flags.NV = true;
+        return is_signed ? 0x7FFFFFFFu : 0xFFFFFFFFu;
+    }
+    bool sign = sign_of(a);
+    uint32_t raw_exp = (a >> 23) & 0xFFu;
+    uint32_t frac = a & 0x7FFFFFu;
+    if (raw_exp == 0xFFu) {
+        flags.NV = true;
+        if (is_signed) return sign ? 0x80000000u : 0x7FFFFFFFu;
+        return sign ? 0u : 0xFFFFFFFFu;
+    }
+    if (raw_exp == 0 && frac == 0) return 0u;
+
+    uint64_t int_part = 0;
+    bool nonzero_frac = false;
+    bool eq_half = false;
+    bool gt_half = false;
+
+    if (raw_exp == 0) {
+        nonzero_frac = true;
+    } else {
+        int32_t e = static_cast<int32_t>(raw_exp) - 127;
+        uint64_t sig = 0x00800000ULL | frac;
+        if (e >= 32) {
+            flags.NV = true;
+            if (is_signed) return sign ? 0x80000000u : 0x7FFFFFFFu;
+            return sign ? 0u : 0xFFFFFFFFu;
+        }
+        if (e < -1) {
+            nonzero_frac = true;
+        } else if (e == -1) {
+            nonzero_frac = true;
+            eq_half = (frac == 0);
+            gt_half = (frac != 0);
+        } else if (e >= 23) {
+            int_part = sig << (e - 23);
+        } else {
+            int frac_bits = 23 - e;
+            int_part = sig >> frac_bits;
+            uint64_t rem = sig & ((1ULL << frac_bits) - 1);
+            uint64_t half = 1ULL << (frac_bits - 1);
+            nonzero_frac = (rem != 0);
+            eq_half = (rem == half);
+            gt_half = (rem > half);
+        }
+    }
+
+    bool inc = false;
+    switch (rm) {
+        case RoundingMode::RNE: inc = gt_half || (eq_half && ((int_part & 1ULL) != 0)); break;
+        case RoundingMode::RMM: inc = gt_half || eq_half; break;
+        case RoundingMode::RTZ: inc = false; break;
+        case RoundingMode::RDN: inc = sign && nonzero_frac; break;
+        case RoundingMode::RUP: inc = !sign && nonzero_frac; break;
+        default: break;
+    }
+
+    uint64_t mag = int_part + (inc ? 1ULL : 0ULL);
+    if (is_signed) {
+        if (sign) {
+            if (mag > 0x80000000ULL) { flags.NV = true; return 0x80000000u; }
+            if (nonzero_frac) flags.NX = true;
+            return static_cast<uint32_t>(0ULL - mag);
+        } else {
+            if (mag > 0x7FFFFFFFULL) { flags.NV = true; return 0x7FFFFFFFu; }
+            if (nonzero_frac) flags.NX = true;
+            return static_cast<uint32_t>(mag);
+        }
+    } else {
+        if (sign) {
+            if (mag != 0) { flags.NV = true; return 0u; }
+            if (nonzero_frac) flags.NX = true;
+            return 0u;
+        } else {
+            if (mag > 0xFFFFFFFFULL) { flags.NV = true; return 0xFFFFFFFFu; }
+            if (nonzero_frac) flags.NX = true;
+            return static_cast<uint32_t>(mag);
+        }
+    }
+}
+
+inline uint32_t fcvt_s_wu(uint32_t a, RoundingMode rm, FFlags& flags) {
+    if (a == 0) return POS_ZERO;
+    int lz = clz32(a);
+    int32_t exp = 127 + (31 - lz);
+    uint32_t sig = (lz == 0) ? shift_right_jam32(a, 1) : (a << (lz - 1));
+    return round_pack_f32(false, exp, sig, rm, flags);
+}
+
+inline uint32_t fcvt_s_w(int32_t a, RoundingMode rm, FFlags& flags) {
+    if (a == 0) return POS_ZERO;
+    bool sign = (a < 0);
+    uint32_t mag = sign ? (0u - static_cast<uint32_t>(a)) : static_cast<uint32_t>(a);
+    int lz = clz32(mag);
+    int32_t exp = 127 + (31 - lz);
+    uint32_t sig = (lz == 0) ? shift_right_jam32(mag, 1) : (mag << (lz - 1));
+    return round_pack_f32(sign, exp, sig, rm, flags);
+}
+
+inline int ordered_cmp(uint32_t a, uint32_t b) {
+    if (is_zero(a) && is_zero(b)) return 0;
+    bool sa = sign_of(a), sb = sign_of(b);
+    if (sa != sb) return sa ? -1 : 1;
+    if (a == b) return 0;
+    return (sa ? (a > b) : (a < b)) ? -1 : 1;
+}
+
+inline uint32_t fmin_s(uint32_t a, uint32_t b, FFlags& flags) {
+    if (is_snan(a) || is_snan(b)) flags.NV = true;
+    if (is_nan(a) && is_nan(b)) return CANONICAL_QNAN;
+    if (is_nan(a)) return b;
+    if (is_nan(b)) return a;
+    if (is_zero(a) && is_zero(b)) {
+        return (sign_of(a) || sign_of(b)) ? NEG_ZERO : POS_ZERO;
+    }
+    return (ordered_cmp(a, b) <= 0) ? a : b;
+}
+
+inline uint32_t fmax_s(uint32_t a, uint32_t b, FFlags& flags) {
+    if (is_snan(a) || is_snan(b)) flags.NV = true;
+    if (is_nan(a) && is_nan(b)) return CANONICAL_QNAN;
+    if (is_nan(a)) return b;
+    if (is_nan(b)) return a;
+    if (is_zero(a) && is_zero(b)) {
+        return (!sign_of(a) || !sign_of(b)) ? POS_ZERO : NEG_ZERO;
+    }
+    return (ordered_cmp(a, b) >= 0) ? a : b;
+}
+
+inline uint32_t feq_s(uint32_t a, uint32_t b, FFlags& flags) {
+    if (is_nan(a) || is_nan(b)) {
+        if (is_snan(a) || is_snan(b)) flags.NV = true;
+        return 0u;
+    }
+    return (ordered_cmp(a, b) == 0) ? 1u : 0u;
+}
+
+inline uint32_t flt_s(uint32_t a, uint32_t b, FFlags& flags) {
+    if (is_nan(a) || is_nan(b)) {
+        flags.NV = true;
+        return 0u;
+    }
+    return (ordered_cmp(a, b) < 0) ? 1u : 0u;
+}
+
+inline uint32_t fle_s(uint32_t a, uint32_t b, FFlags& flags) {
+    if (is_nan(a) || is_nan(b)) {
+        flags.NV = true;
+        return 0u;
+    }
+    return (ordered_cmp(a, b) <= 0) ? 1u : 0u;
+}
+
+} // namespace softfloat
 
 // ============================================================================
 // Instruction Types
@@ -569,17 +1159,18 @@ public:
             return result;
         }
         
-        // Save/restore the host FP rounding mode so the model does not
-        // perturb the embedding application.
-        HostRoundingGuard rounding_guard(rm);
+        auto write_fp_result = [&](uint32_t bits) {
+            fregs.write_bits(instr.rd, bits);
+            result.float_result = softfloat::bits_to_float(bits);
+            result.wrote_float_reg = true;
+        };
         
         switch (instr.type) {
             case InstrType::FLW: {
                 uint32_t addr = iregs.read(instr.rs1) + instr.imm;
                 uint32_t val;
                 if (do_load32(bus, addr, val, result)) {
-                    fregs.write_bits(instr.rd, val);
-                    result.wrote_float_reg = true;
+                    write_fp_result(val);
                     result.memory_read = true;
                 }
                 break;
@@ -595,218 +1186,107 @@ public:
             }
             
             case InstrType::FADD_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = a + b;
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fadd_s(fregs.read_bits(instr.rs1),
+                                               fregs.read_bits(instr.rs2),
+                                               rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FSUB_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = a - b;
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fsub_s(fregs.read_bits(instr.rs1),
+                                               fregs.read_bits(instr.rs2),
+                                               rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FMUL_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = a * b;
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fmul_s(fregs.read_bits(instr.rs1),
+                                               fregs.read_bits(instr.rs2),
+                                               rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FDIV_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = a / b;
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fdiv_s(fregs.read_bits(instr.rs1),
+                                               fregs.read_bits(instr.rs2),
+                                               rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FSQRT_S: {
-                float a = fregs.read(instr.rs1);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = std::sqrt(a);
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fsqrt_s(fregs.read_bits(instr.rs1),
+                                                rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FMIN_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                float r;
-                if (std::isnan(a) && std::isnan(b)) {
-                    r = canonical_nan();
-                } else if (std::isnan(a)) {
-                    r = b;
-                } else if (std::isnan(b)) {
-                    r = a;
-                } else if (a == 0 && b == 0) {
-                    // -0 < +0
-                    uint32_t a_bits = fregs.read_bits(instr.rs1);
-                    (void)fregs.read_bits(instr.rs2);  // b_bits not needed
-                    r = (a_bits & 0x80000000) ? a : b;
-                } else {
-                    r = (a < b) ? a : b;
-                }
-                // Signal if either is signaling NaN
-                if (is_snan(a) || is_snan(b)) result.flags.NV = true;
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
+                uint32_t r = softfloat::fmin_s(fregs.read_bits(instr.rs1),
+                                               fregs.read_bits(instr.rs2),
+                                               result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FMAX_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                float r;
-                if (std::isnan(a) && std::isnan(b)) {
-                    r = canonical_nan();
-                } else if (std::isnan(a)) {
-                    r = b;
-                } else if (std::isnan(b)) {
-                    r = a;
-                } else if (a == 0 && b == 0) {
-                    uint32_t a_bits = fregs.read_bits(instr.rs1);
-                    (void)fregs.read_bits(instr.rs2);  // b_bits not needed
-                    r = (a_bits & 0x80000000) ? b : a;
-                } else {
-                    r = (a > b) ? a : b;
-                }
-                if (is_snan(a) || is_snan(b)) result.flags.NV = true;
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
+                uint32_t r = softfloat::fmax_s(fregs.read_bits(instr.rs1),
+                                               fregs.read_bits(instr.rs2),
+                                               result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FMADD_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                float c = fregs.read(instr.rs3);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = std::fma(a, b, c);
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fma_s(fregs.read_bits(instr.rs1),
+                                              fregs.read_bits(instr.rs2),
+                                              fregs.read_bits(instr.rs3),
+                                              rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FMSUB_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                float c = fregs.read(instr.rs3);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = std::fma(a, b, -c);
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fma_s(fregs.read_bits(instr.rs1),
+                                              fregs.read_bits(instr.rs2),
+                                              fregs.read_bits(instr.rs3) ^ 0x80000000u,
+                                              rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FNMADD_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                float c = fregs.read(instr.rs3);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = -std::fma(a, b, c);
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fma_s(fregs.read_bits(instr.rs1) ^ 0x80000000u,
+                                              fregs.read_bits(instr.rs2),
+                                              fregs.read_bits(instr.rs3) ^ 0x80000000u,
+                                              rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FNMSUB_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                float c = fregs.read(instr.rs3);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = -std::fma(a, b, -c);
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fma_s(fregs.read_bits(instr.rs1) ^ 0x80000000u,
+                                              fregs.read_bits(instr.rs2),
+                                              fregs.read_bits(instr.rs3),
+                                              rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FCVT_W_S: {
-                // Saturating conversion. NV is raised iff the input is NaN or
-                // the *rounded* value is out of [-2^31, 2^31-1]; note that
-                // exactly -2^31 is a valid in-range result. NX is raised for
-                // any in-range inexact conversion.
-                float a = fregs.read(instr.rs1);
-                int32_t r;
-                if (std::isnan(a)) {
-                    r = INT32_MAX;
-                    result.flags.NV = true;
-                } else {
-                    float rounded = round_to_int(a, rm);
-                    if (rounded >= 2147483648.0f) {          // >= 2^31
-                        r = INT32_MAX;
-                        result.flags.NV = true;
-                    } else if (rounded < -2147483648.0f) {   // < -2^31
-                        r = INT32_MIN;
-                        result.flags.NV = true;
-                    } else {
-                        r = static_cast<int32_t>(rounded);
-                        if (rounded != a) result.flags.NX = true;
-                    }
-                }
-                result.int_result = static_cast<uint32_t>(r);
+                result.int_result = softfloat::fcvt_int_s(
+                    fregs.read_bits(instr.rs1), true, rm, result.flags);
                 iregs.write(instr.rd, result.int_result);
                 result.wrote_int_reg = true;
                 break;
             }
             
             case InstrType::FCVT_WU_S: {
-                // Saturating conversion. NV is raised iff the input is NaN or
-                // the *rounded* value is out of [0, 2^32-1]; e.g. -0.5 with
-                // RTZ rounds to 0 and raises only NX, while -1.0 raises NV.
-                float a = fregs.read(instr.rs1);
-                uint32_t r;
-                if (std::isnan(a)) {
-                    r = UINT32_MAX;
-                    result.flags.NV = true;
-                } else {
-                    float rounded = round_to_int(a, rm);
-                    if (rounded >= 4294967296.0f) {          // >= 2^32
-                        r = UINT32_MAX;
-                        result.flags.NV = true;
-                    } else if (rounded < 0.0f) {             // rounded below 0
-                        r = 0;
-                        result.flags.NV = true;
-                    } else {
-                        r = static_cast<uint32_t>(rounded);
-                        if (rounded != a) result.flags.NX = true;
-                    }
-                }
-                result.int_result = r;
+                result.int_result = softfloat::fcvt_int_s(
+                    fregs.read_bits(instr.rs1), false, rm, result.flags);
                 iregs.write(instr.rd, result.int_result);
                 result.wrote_int_reg = true;
                 break;
@@ -814,23 +1294,15 @@ public:
             
             case InstrType::FCVT_S_W: {
                 int32_t a = static_cast<int32_t>(iregs.read(instr.rs1));
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = static_cast<float>(a);
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fcvt_s_w(a, rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
             case InstrType::FCVT_S_WU: {
                 uint32_t a = iregs.read(instr.rs1);
-                std::feclearexcept(FE_ALL_EXCEPT);
-                float r = static_cast<float>(a);
-                result.float_result = r;
-                write_canonical(fregs, instr.rd, r);
-                result.wrote_float_reg = true;
-                update_flags(result.flags);
+                uint32_t r = softfloat::fcvt_s_wu(a, rm, result.flags);
+                write_fp_result(r);
                 break;
             }
             
@@ -842,36 +1314,29 @@ public:
             }
             
             case InstrType::FMV_W_X: {
-                fregs.write_bits(instr.rd, iregs.read(instr.rs1));
-                result.wrote_float_reg = true;
+                write_fp_result(iregs.read(instr.rs1));
                 break;
             }
             
             case InstrType::FEQ_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                if (is_snan(a) || is_snan(b)) result.flags.NV = true;
-                result.int_result = (a == b) ? 1 : 0;
+                result.int_result = softfloat::feq_s(
+                    fregs.read_bits(instr.rs1), fregs.read_bits(instr.rs2), result.flags);
                 iregs.write(instr.rd, result.int_result);
                 result.wrote_int_reg = true;
                 break;
             }
             
             case InstrType::FLT_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                if (std::isnan(a) || std::isnan(b)) result.flags.NV = true;
-                result.int_result = (a < b) ? 1 : 0;
+                result.int_result = softfloat::flt_s(
+                    fregs.read_bits(instr.rs1), fregs.read_bits(instr.rs2), result.flags);
                 iregs.write(instr.rd, result.int_result);
                 result.wrote_int_reg = true;
                 break;
             }
             
             case InstrType::FLE_S: {
-                float a = fregs.read(instr.rs1);
-                float b = fregs.read(instr.rs2);
-                if (std::isnan(a) || std::isnan(b)) result.flags.NV = true;
-                result.int_result = (a <= b) ? 1 : 0;
+                result.int_result = softfloat::fle_s(
+                    fregs.read_bits(instr.rs1), fregs.read_bits(instr.rs2), result.flags);
                 iregs.write(instr.rd, result.int_result);
                 result.wrote_int_reg = true;
                 break;
@@ -880,27 +1345,21 @@ public:
             case InstrType::FSGNJ_S: {
                 uint32_t a = fregs.read_bits(instr.rs1);
                 uint32_t b = fregs.read_bits(instr.rs2);
-                uint32_t r = (a & 0x7FFFFFFF) | (b & 0x80000000);
-                fregs.write_bits(instr.rd, r);
-                result.wrote_float_reg = true;
+                write_fp_result((a & 0x7FFFFFFFu) | (b & 0x80000000u));
                 break;
             }
             
             case InstrType::FSGNJN_S: {
                 uint32_t a = fregs.read_bits(instr.rs1);
                 uint32_t b = fregs.read_bits(instr.rs2);
-                uint32_t r = (a & 0x7FFFFFFF) | (~b & 0x80000000);
-                fregs.write_bits(instr.rd, r);
-                result.wrote_float_reg = true;
+                write_fp_result((a & 0x7FFFFFFFu) | (~b & 0x80000000u));
                 break;
             }
             
             case InstrType::FSGNJX_S: {
                 uint32_t a = fregs.read_bits(instr.rs1);
                 uint32_t b = fregs.read_bits(instr.rs2);
-                uint32_t r = (a & 0x7FFFFFFF) | ((a ^ b) & 0x80000000);
-                fregs.write_bits(instr.rd, r);
-                result.wrote_float_reg = true;
+                write_fp_result((a & 0x7FFFFFFFu) | ((a ^ b) & 0x80000000u));
                 break;
             }
             
@@ -927,46 +1386,6 @@ public:
     }
     
 private:
-    /**
-     * RAII guard: sets the host FP rounding mode for the duration of one
-     * instruction and restores the previous mode afterwards.
-     *
-     * NOTE ON RMM: the host FPU has no "round to nearest, ties to max
-     * magnitude" mode, so RMM arithmetic is approximated with RNE (they
-     * differ only for exact ties of the infinitely-precise result).
-     * Integer conversions implement RMM exactly via std::round. For
-     * bit-exact RMM arithmetic a softfloat backend would be required.
-     */
-    class HostRoundingGuard {
-        int saved;
-    public:
-        explicit HostRoundingGuard(RoundingMode rm) : saved(std::fegetround()) {
-            int host_rm;
-            switch (rm) {
-                case RoundingMode::RTZ: host_rm = FE_TOWARDZERO; break;
-                case RoundingMode::RDN: host_rm = FE_DOWNWARD; break;
-                case RoundingMode::RUP: host_rm = FE_UPWARD; break;
-                case RoundingMode::RNE:
-                case RoundingMode::RMM:   // approximated, see note above
-                default:                 host_rm = FE_TONEAREST; break;
-            }
-            std::fesetround(host_rm);
-        }
-        ~HostRoundingGuard() { std::fesetround(saved); }
-        HostRoundingGuard(const HostRoundingGuard&) = delete;
-        HostRoundingGuard& operator=(const HostRoundingGuard&) = delete;
-    };
-    
-    // Write a float result with RISC-V NaN canonicalization: any NaN
-    // produced by an arithmetic operation is stored as 0x7FC00000.
-    static void write_canonical(FRegFile& fregs, uint8_t rd, float r) {
-        if (std::isnan(r)) {
-            fregs.write_bits(rd, 0x7FC00000u);
-        } else {
-            fregs.write(rd, r);
-        }
-    }
-    
     // Word load/store via the shared mem_access helpers.
     bool do_load32(Bus& bus, uint32_t addr, uint32_t& val, ExecResult& result) const {
         uint32_t cause, tval;
@@ -992,43 +1411,6 @@ private:
         result.error = (cause == exception::STORE_ADDR_MISALIGNED)
                        ? "Store address misaligned" : "Store access fault";
         return false;
-    }
-    
-    void update_flags(FFlags& flags) const {
-        if (std::fetestexcept(FE_INEXACT)) flags.NX = true;
-        if (std::fetestexcept(FE_UNDERFLOW)) flags.UF = true;
-        if (std::fetestexcept(FE_OVERFLOW)) flags.OF = true;
-        if (std::fetestexcept(FE_DIVBYZERO)) flags.DZ = true;
-        if (std::fetestexcept(FE_INVALID)) flags.NV = true;
-    }
-    
-    bool is_snan(float f) const {
-        uint32_t bits;
-        std::memcpy(&bits, &f, sizeof(bits));
-        uint32_t exp = (bits >> 23) & 0xFF;
-        uint32_t frac = bits & 0x7FFFFF;
-        return (exp == 0xFF) && (frac != 0) && !(frac & 0x400000);
-    }
-    
-    // Round f to an integral value under the given RISC-V rounding mode.
-    // Every case is independent of the ambient host rounding mode: RNE
-    // pins FE_TONEAREST around nearbyint, so this helper stays correct
-    // even if called outside a HostRoundingGuard.
-    float round_to_int(float f, RoundingMode rm) const {
-        switch (rm) {
-            case RoundingMode::RTZ: return std::trunc(f);
-            case RoundingMode::RDN: return std::floor(f);
-            case RoundingMode::RUP: return std::ceil(f);
-            case RoundingMode::RMM: return std::round(f);
-            case RoundingMode::RNE:
-            default: {
-                int saved = std::fegetround();
-                std::fesetround(FE_TONEAREST);
-                float r = std::nearbyint(f);
-                std::fesetround(saved);
-                return r;
-            }
-        }
     }
 };
 
@@ -1125,43 +1507,44 @@ inline std::string DecodedInstr::mnemonic() const {
 namespace encode {
     // I-type for FLW: imm[11:0] | rs1 | 010 | rd | 0000111
     inline uint32_t flw(uint8_t rd, uint8_t rs1, int32_t imm) {
-        return ((imm & 0xFFF) << 20) |
-               ((rs1 & 0x1F) << 15) |
-               (funct3::W << 12) |
-               ((rd & 0x1F) << 7) |
+        return ((static_cast<uint32_t>(imm) & 0xFFFu) << 20) |
+               ((static_cast<uint32_t>(rs1) & 0x1Fu) << 15) |
+               (static_cast<uint32_t>(funct3::W) << 12) |
+               ((static_cast<uint32_t>(rd) & 0x1Fu) << 7) |
                opcode::LOAD_FP;
     }
     
     // S-type for FSW: imm[11:5] | rs2 | rs1 | 010 | imm[4:0] | 0100111
     inline uint32_t fsw(uint8_t rs2, uint8_t rs1, int32_t imm) {
-        return ((imm & 0xFE0) << 20) |
-               ((rs2 & 0x1F) << 20) |
-               ((rs1 & 0x1F) << 15) |
-               (funct3::W << 12) |
-               ((imm & 0x1F) << 7) |
+        uint32_t uimm = static_cast<uint32_t>(imm);
+        return ((uimm & 0xFE0u) << 20) |
+               ((static_cast<uint32_t>(rs2) & 0x1Fu) << 20) |
+               ((static_cast<uint32_t>(rs1) & 0x1Fu) << 15) |
+               (static_cast<uint32_t>(funct3::W) << 12) |
+               ((uimm & 0x1Fu) << 7) |
                opcode::STORE_FP;
     }
     
     // R-type for most F ops
     inline uint32_t r_type_f(uint8_t funct7, uint8_t rs2, uint8_t rs1, 
                              uint8_t rm, uint8_t rd, uint8_t op) {
-        return ((funct7 & 0x7F) << 25) |
-               ((rs2 & 0x1F) << 20) |
-               ((rs1 & 0x1F) << 15) |
-               ((rm & 0x7) << 12) |
-               ((rd & 0x1F) << 7) |
+        return ((static_cast<uint32_t>(funct7) & 0x7Fu) << 25) |
+               ((static_cast<uint32_t>(rs2) & 0x1Fu) << 20) |
+               ((static_cast<uint32_t>(rs1) & 0x1Fu) << 15) |
+               ((static_cast<uint32_t>(rm) & 0x7u) << 12) |
+               ((static_cast<uint32_t>(rd) & 0x1Fu) << 7) |
                op;
     }
     
     // R4-type for fused multiply-add
     inline uint32_t r4_type(uint8_t rs3, uint8_t rs2, uint8_t rs1,
                             uint8_t rm, uint8_t rd, uint8_t op) {
-        return ((rs3 & 0x1F) << 27) |
-               (0b00 << 25) |  // fmt = S
-               ((rs2 & 0x1F) << 20) |
-               ((rs1 & 0x1F) << 15) |
-               ((rm & 0x7) << 12) |
-               ((rd & 0x1F) << 7) |
+        return ((static_cast<uint32_t>(rs3) & 0x1Fu) << 27) |
+               (0b00u << 25) |  // fmt = S
+               ((static_cast<uint32_t>(rs2) & 0x1Fu) << 20) |
+               ((static_cast<uint32_t>(rs1) & 0x1Fu) << 15) |
+               ((static_cast<uint32_t>(rm) & 0x7u) << 12) |
+               ((static_cast<uint32_t>(rd) & 0x1Fu) << 7) |
                op;
     }
     

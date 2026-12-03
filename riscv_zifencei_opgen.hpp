@@ -87,6 +87,14 @@ enum class InstrType {
     COUNT
 };
 
+// Bit for a type in the enable mask
+constexpr uint64_t type_bit(InstrType t) { return 1ull << static_cast<unsigned>(t); }
+
+// Named instruction-group masks (uniform API across all opgens)
+namespace groups {
+    constexpr uint64_t ALL = ~0ull;
+}
+
 // ============================================================================
 // Opcode Generator Class
 // ============================================================================
@@ -115,9 +123,12 @@ public:
     // (only one instruction type exists here; an empty mask is legalized
     // back to enabled).
     void enable_group(uint64_t group_mask, bool on = true) {
-        if (group_mask != 0) type_enabled_ = on;
+        if (group_mask & type_bit(InstrType::FENCE_I)) type_enabled_ = on;
     }
     void enable(InstrType, bool on = true) { type_enabled_ = on; }
+    bool is_enabled(InstrType t) const {
+        return (t == InstrType::FENCE_I) && type_enabled_;
+    }
 
     uint32_t generate(InstrType type) {
         (void)type;  // Only one type

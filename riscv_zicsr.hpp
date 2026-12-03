@@ -59,6 +59,7 @@ namespace csr_addr {
     
     // Supervisor Protection and Translation
     constexpr uint16_t SATP        = 0x180;  // SRW - Supervisor address translation
+    constexpr uint16_t SENVCFG     = 0x10A;  // SRW - Supervisor environment config (priv >= 1.12)
     
     // =========================================================================
     // Machine-level CSRs
@@ -156,14 +157,14 @@ public:
     static constexpr uint32_t MSTATUS_MPIE = 1u << 7;
     static constexpr uint32_t MSTATUS_SPP  = 1u << 8;
     static constexpr uint32_t MSTATUS_MPP  = 3u << 11;
-    static constexpr uint32_t MSTATUS_FS   = 3u << 13;   // hardwired to Dirty (11) when F
+    static constexpr uint32_t MSTATUS_FS   = 3u << 13;   // 00=Off, 01=Initial, 10=Clean, 11=Dirty
     static constexpr uint32_t MSTATUS_MPRV = 1u << 17;
     static constexpr uint32_t MSTATUS_SUM  = 1u << 18;
     static constexpr uint32_t MSTATUS_MXR  = 1u << 19;
     static constexpr uint32_t MSTATUS_TVM  = 1u << 20;
     static constexpr uint32_t MSTATUS_TW   = 1u << 21;
     static constexpr uint32_t MSTATUS_TSR  = 1u << 22;
-    static constexpr uint32_t MSTATUS_SD   = 1u << 31;   // reflects FS == 11
+    static constexpr uint32_t MSTATUS_SD   = 1u << 31;   // read-only summary: FS == 11
 
     // mie/mip bit positions
     static constexpr uint32_t MI_SSI = 1u << 1;
@@ -173,15 +174,21 @@ public:
     static constexpr uint32_t MI_SEI = 1u << 9;
     static constexpr uint32_t MI_MEI = 1u << 11;
 
-    static constexpr uint32_t MI_MASK = MI_SSI | MI_MSI | MI_STI | MI_MTI | MI_SEI | MI_MEI;
+    static constexpr uint32_t MI_S_MASK = MI_SSI | MI_STI | MI_SEI;
+    static constexpr uint32_t MI_M_MASK = MI_MSI | MI_MTI | MI_MEI;
+    static constexpr uint32_t MI_MASK   = MI_S_MASK | MI_M_MASK;
 
     uint32_t mip_writable_mask() const {
-        // Per priv spec v1.12, mip.MSIP is always software-writable, and
-        // mip.SSIP/STIP/SEIP are software-writable by M-mode when S-mode
-        // exists (the CPU's interrupt input lines drive the same bits via
-        // the set() backdoor, which is the other spec-sanctioned option).
-        // MTIP/MEIP in mip are read-only (platform-driven).
-        return s_mode_enabled ? (MI_MSI | MI_SSI | MI_STI | MI_SEI) : MI_MSI;
+        // Per priv spec v1.12 §3.1.9:
+        // - MSIP, MTIP, MEIP are read-only in mip (driven via platform /
+        //   memory-mapped CLINT/PLIC, not CSR writes to mip).
+        // - When S-mode is implemented, SSIP, STIP, and the software bit
+        //   of SEIP are writable by M-mode in mip.
+        return s_mode_enabled ? MI_S_MASK : 0u;
+    }
+
+    uint32_t mi_implemented_mask() const {
+        return s_mode_enabled ? MI_MASK : MI_M_MASK;
     }
 
 private:
@@ -189,10 +196,12 @@ private:
     PrivilegeLevel current_privilege = PrivilegeLevel::MACHINE;
     ReadCallback read_callback;
     WriteCallback write_callback;
-    bool f_extension = true;        // fflags/frm/fcsr exist and FS/SD are set
+    bool f_extension = true;        // fflags/frm/fcsr exist and mstatus.FS is active
+    uint8_t fs_reset = 1;           // mstatus.FS reset state when F enabled (1 = Initial)
     bool zcmt_enabled = false;      // true if the Zcmt jvt CSR exists
-    bool s_mode_enabled = false;      // true if Supervisor mode is implemented
-    bool u_mode_enabled = false;      // true if User mode is implemented
+    bool s_mode_enabled = false;    // true if Supervisor mode is implemented
+    bool u_mode_enabled = false;    // true if User mode is implemented
+    bool ext_seip = false;          // external SEIP pin (ORed into mip.SEIP / sip.SEIP)
     uint32_t mepc_mask = ~1u;       // ~1 with C (IALIGN=16), ~3 without
 
     // Bits that are visible in sstatus (read) and writable through sstatus.
@@ -201,29 +210,24 @@ private:
         MSTATUS_MXR | MSTATUS_SUM | MSTATUS_FS | MSTATUS_SD;
     static constexpr uint32_t SSTATUS_WRITE_MASK =
         MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP |
-        MSTATUS_MXR | MSTATUS_SUM;
+        MSTATUS_MXR | MSTATUS_SUM | MSTATUS_FS;
 
-    uint32_t mstatus_hardwired() const {
-        // FS is hardwired to Dirty (11) and SD to 1 when the F extension is
-        // present (a legal WARL choice for an implementation that does not
-        // track FP context state).
-        uint32_t hw = 0;
-        if (f_extension) hw |= MSTATUS_FS | MSTATUS_SD;
-        return hw;
+    uint32_t compute_sd(uint32_t mstatus) const {
+        return (f_extension && ((mstatus & MSTATUS_FS) == MSTATUS_FS))
+               ? MSTATUS_SD : 0u;
     }
 
     uint32_t mstatus_legal_mask() const {
-        uint32_t mask = MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP |
-                        MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP |
-                        MSTATUS_MPRV | MSTATUS_SUM | MSTATUS_MXR |
-                        MSTATUS_TVM | MSTATUS_TW | MSTATUS_TSR;
-        if (!s_mode_enabled) {
-            mask &= ~(MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP |
-                      MSTATUS_SUM | MSTATUS_TVM | MSTATUS_TSR);
-            mask &= ~MSTATUS_TW;  // no S/U mode for WFI timeout to affect
+        uint32_t mask = MSTATUS_MIE | MSTATUS_MPIE | MSTATUS_MPP;
+        if (f_extension) {
+            mask |= MSTATUS_FS;
         }
-        if (!u_mode_enabled) {
-            mask &= ~(MSTATUS_MPRV | MSTATUS_SUM | MSTATUS_MXR | MSTATUS_TW);
+        if (u_mode_enabled || s_mode_enabled) {
+            mask |= MSTATUS_MPRV | MSTATUS_TW;
+        }
+        if (s_mode_enabled) {
+            mask |= MSTATUS_SIE | MSTATUS_SPIE | MSTATUS_SPP |
+                    MSTATUS_SUM | MSTATUS_MXR | MSTATUS_TVM | MSTATUS_TSR;
         }
         return mask;
     }
@@ -234,9 +238,26 @@ private:
         if (!s_mode_enabled && mpp == 1) mpp = 3;
         return mpp;
     }
+
+    uint32_t legalize_mstatus(uint32_t value) const {
+        uint32_t v = value & mstatus_legal_mask();
+        uint32_t mpp = legalize_mpp((v >> 11) & 3u);
+        v = (v & ~MSTATUS_MPP) | (mpp << 11);
+        return (v & ~MSTATUS_SD) | compute_sd(v);
+    }
+
+    uint32_t effective_mip(uint32_t stored_mip) const {
+        return stored_mip | ((s_mode_enabled && ext_seip) ? MI_SEI : 0u);
+    }
+
+    uint32_t get_stored(uint16_t addr) const {
+        auto it = csrs.find(addr);
+        return (it != csrs.end()) ? it->second : 0;
+    }
     
     void init_storage() {
         csrs.clear();
+        ext_seip = false;
         
         // Floating-point state (single fcsr cell backs fflags/frm/fcsr)
         csrs[csr_addr::FCSR] = 0;
@@ -261,7 +282,12 @@ private:
         csrs[csr_addr::MENVCFGH] = 0;
         
         // Machine trap setup / handling
-        csrs[csr_addr::MSTATUS] = mstatus_hardwired() | MSTATUS_MPP; // MPP = M
+        uint32_t init_ms = MSTATUS_MPP;         // MPP = M
+        if (f_extension) {
+            init_ms |= (static_cast<uint32_t>(fs_reset & 0x3u) << 13);
+            init_ms |= compute_sd(init_ms);
+        }
+        csrs[csr_addr::MSTATUS] = init_ms;
         csrs[csr_addr::MTVEC] = 0;
         csrs[csr_addr::MIE] = 0;
         csrs[csr_addr::MEPC] = 0;
@@ -270,8 +296,8 @@ private:
         csrs[csr_addr::MSCRATCH] = 0;
         csrs[csr_addr::MIP] = 0;
 
-        // Machine delegation and counter enables
-        if (s_mode_enabled || u_mode_enabled) {
+        // Machine delegation (exists only with S-mode; N-ext removed)
+        if (s_mode_enabled) {
             csrs[csr_addr::MEDELEG] = 0;
             csrs[csr_addr::MIDELEG] = 0;
         }
@@ -283,6 +309,7 @@ private:
             csrs[csr_addr::SIE] = 0;
             csrs[csr_addr::STVEC] = 0;
             csrs[csr_addr::SCOUNTEREN] = 0;
+            csrs[csr_addr::SENVCFG] = 0;        // priv >= 1.12, WARL zero
             csrs[csr_addr::SSCRATCH] = 0;
             csrs[csr_addr::SEPC] = 0;
             csrs[csr_addr::SCAUSE] = 0;
@@ -308,15 +335,31 @@ public:
     void set_zcmt(bool enabled) { zcmt_enabled = enabled; }
     bool has_zcmt() const { return zcmt_enabled; }
     
+    void set_fs_reset(uint8_t fs) { fs_reset = fs & 0x3u; }
+    uint8_t get_fs_reset() const { return fs_reset; }
+
     void set_f_extension(bool enabled) {
         f_extension = enabled;
-        // Re-legalize mstatus hardwired fields
-        uint32_t v = csrs[csr_addr::MSTATUS];
-        v &= mstatus_legal_mask();
-        csrs[csr_addr::MSTATUS] = v | mstatus_hardwired();
+        // Re-legalize mstatus FS/SD fields
+        csrs[csr_addr::MSTATUS] = legalize_mstatus(get_stored(csr_addr::MSTATUS));
     }
 
     bool has_f_extension() const { return f_extension; }
+
+    // Is the floating-point unit architecturally accessible (F enabled and
+    // mstatus.FS != Off)?
+    bool is_fp_enabled() const {
+        return f_extension &&
+               ((get_stored(csr_addr::MSTATUS) & MSTATUS_FS) != 0u);
+    }
+
+    // Mark mstatus.FS = Dirty (11) and mstatus.SD = 1 after FP state modification.
+    void mark_fs_dirty() {
+        if (f_extension) {
+            uint32_t ms = get_stored(csr_addr::MSTATUS);
+            csrs[csr_addr::MSTATUS] = ms | MSTATUS_FS | MSTATUS_SD;
+        }
+    }
 
     void set_s_mode(bool enabled) { s_mode_enabled = enabled; }
     bool has_s_mode() const { return s_mode_enabled; }
@@ -326,6 +369,26 @@ public:
     
     // IALIGN=16 (C enabled) -> mask ~1; IALIGN=32 -> mask ~3
     void set_mepc_mask(uint32_t mask) { mepc_mask = mask; }
+    uint32_t get_mepc_mask() const { return mepc_mask; }
+
+    // Legalize a trap-vector register (mtvec/stvec) value per WARL rules.
+    static uint32_t legalize_tvec(uint32_t value) {
+        uint32_t mode = value & 0x3u;
+        if (mode > 1u) mode = 0u;
+        return (value & ~0x3u) | mode;
+    }
+
+    // External interrupt pin helpers (bypass CSR write legalization/callback)
+    void set_mip_hw_bit(uint32_t bit, bool level) {
+        uint32_t mip = get_stored(csr_addr::MIP);
+        if (level) mip |= bit; else mip &= ~bit;
+        csrs[csr_addr::MIP] = mip;
+    }
+
+    // External supervisor-external-interrupt pin (architecturally ORed
+    // with the software-writable mip.SEIP bit per priv spec v1.12 §3.1.9).
+    void set_ext_seip(bool level) { ext_seip = level; }
+    bool get_ext_seip() const { return ext_seip; }
     
     // Raw MISA update (misa itself is read-only through CSR instructions)
     void set_misa(uint32_t value) { csrs[csr_addr::MISA] = value; }
@@ -422,9 +485,18 @@ public:
             case csr_addr::TIMEH:   return read_raw(csr_addr::MCYCLEH);
             case csr_addr::INSTRET: return read_raw(csr_addr::MINSTRET);
             case csr_addr::INSTRETH:return read_raw(csr_addr::MINSTRETH);
-            case csr_addr::SSTATUS: return read_raw(csr_addr::MSTATUS) & SSTATUS_READ_MASK;
-            case csr_addr::SIE:     return read_raw(csr_addr::MIE) & get(csr_addr::MIDELEG);
-            case csr_addr::SIP:     return read_raw(csr_addr::MIP) & get(csr_addr::MIDELEG);
+            case csr_addr::MSTATUS: {
+                uint32_t ms = read_raw(csr_addr::MSTATUS);
+                return (ms & ~MSTATUS_SD) | compute_sd(ms);
+            }
+            case csr_addr::SSTATUS: {
+                uint32_t ms = read_raw(csr_addr::MSTATUS);
+                ms = (ms & ~MSTATUS_SD) | compute_sd(ms);
+                return ms & SSTATUS_READ_MASK;
+            }
+            case csr_addr::MIP:     return effective_mip(read_raw(csr_addr::MIP));
+            case csr_addr::SIE:     return read_raw(csr_addr::MIE) & get_stored(csr_addr::MIDELEG);
+            case csr_addr::SIP:     return effective_mip(read_raw(csr_addr::MIP)) & get_stored(csr_addr::MIDELEG);
             default:                return read_raw(addr);
         }
     }
@@ -434,7 +506,7 @@ private:
     // the storage map.
     uint32_t read_raw(uint16_t addr) const {
         if (read_callback) return read_callback(addr);
-        return get(addr);
+        return get_stored(addr);
     }
     
 public:
@@ -449,12 +521,12 @@ public:
         if (write_callback) write_callback(addr, value);
         switch (addr) {
             case csr_addr::FFLAGS: {
-                uint32_t fcsr = get(csr_addr::FCSR);
+                uint32_t fcsr = get_stored(csr_addr::FCSR);
                 csrs[csr_addr::FCSR] = (fcsr & ~0x1Fu) | (value & 0x1F);
                 break;
             }
             case csr_addr::FRM: {
-                uint32_t fcsr = get(csr_addr::FCSR);
+                uint32_t fcsr = get_stored(csr_addr::FCSR);
                 csrs[csr_addr::FCSR] = (fcsr & ~0xE0u) | ((value & 0x7) << 5);
                 break;
             }
@@ -463,20 +535,13 @@ public:
                 break;
             
             case csr_addr::MSTATUS: {
-                uint32_t v = value & mstatus_legal_mask();
-                uint32_t mpp = (v >> 11) & 3u;
-                mpp = legalize_mpp(mpp);
-                v &= ~MSTATUS_MPP;
-                v |= (mpp << 11);
-                csrs[csr_addr::MSTATUS] = v | mstatus_hardwired();
+                csrs[csr_addr::MSTATUS] = legalize_mstatus(value);
                 break;
             }
             case csr_addr::MTVEC: {
                 // WARL mode field: only Direct (0) and Vectored (1) are
                 // supported; reserved modes are legalized to Direct.
-                uint32_t mode = value & 0x3;
-                if (mode > 1) mode = 0;
-                csrs[csr_addr::MTVEC] = (value & ~0x3u) | mode;
+                csrs[csr_addr::MTVEC] = legalize_tvec(value);
                 break;
             }
             case csr_addr::MEPC:
@@ -488,6 +553,7 @@ public:
             case csr_addr::MSTATUSH:
             case csr_addr::MENVCFG:
             case csr_addr::MENVCFGH:
+            case csr_addr::SENVCFG:
                 // WARL all-zero (little-endian, no envcfg features).
                 break;
             case csr_addr::JVT:
@@ -498,10 +564,10 @@ public:
                 csrs[csr_addr::JVT] = value & ~0x3Fu;
                 break;
             case csr_addr::MIE:
-                csrs[csr_addr::MIE] = value & MI_MASK;
+                csrs[csr_addr::MIE] = value & mi_implemented_mask();
                 break;
             case csr_addr::MIP: {
-                uint32_t mip = get(csr_addr::MIP);
+                uint32_t mip = get_stored(csr_addr::MIP);
                 uint32_t wmask = mip_writable_mask();
                 csrs[csr_addr::MIP] = (mip & ~wmask) | (value & wmask);
                 break;
@@ -512,31 +578,35 @@ public:
                 csrs[csr_addr::MEDELEG] = value & 0xF7FFu;
                 break;
             case csr_addr::MIDELEG:
-                csrs[csr_addr::MIDELEG] = value & MI_MASK;
+                // Per priv spec v1.12 §3.1.8, machine-level interrupts
+                // (bits 3, 7, 11) are read-only zero in mideleg.
+                csrs[csr_addr::MIDELEG] = value & MI_S_MASK;
                 break;
             case csr_addr::MCOUNTEREN:
-                csrs[csr_addr::MCOUNTEREN] = value;
+                // Per priv spec v1.12 §3.1.11, bits for unimplemented HPM
+                // counters (3..31) are hardwired to 0.
+                csrs[csr_addr::MCOUNTEREN] = value & 0x7u;
                 break;
 
             // Supervisor aliases and CSRs
             case csr_addr::SSTATUS: {
-                uint32_t mstatus = get(csr_addr::MSTATUS);
-                uint32_t v = (mstatus & ~SSTATUS_WRITE_MASK) | (value & SSTATUS_WRITE_MASK);
-                v &= ~MSTATUS_SD;
-                csrs[csr_addr::MSTATUS] = (v & mstatus_legal_mask()) | mstatus_hardwired();
+                uint32_t mstatus = get_stored(csr_addr::MSTATUS);
+                uint32_t wmask = SSTATUS_WRITE_MASK & mstatus_legal_mask();
+                uint32_t v = (mstatus & ~wmask) | (value & wmask);
+                csrs[csr_addr::MSTATUS] = legalize_mstatus(v);
                 break;
             }
             case csr_addr::SIE: {
                 if (!s_mode_enabled) break;
-                uint32_t deleg = get(csr_addr::MIDELEG);
-                uint32_t mie = get(csr_addr::MIE);
+                uint32_t deleg = get_stored(csr_addr::MIDELEG);
+                uint32_t mie = get_stored(csr_addr::MIE);
                 csrs[csr_addr::MIE] = (mie & ~deleg) | (value & deleg & MI_MASK);
                 break;
             }
             case csr_addr::SIP: {
                 if (!s_mode_enabled) break;
-                uint32_t deleg = get(csr_addr::MIDELEG);
-                uint32_t mip = get(csr_addr::MIP);
+                uint32_t deleg = get_stored(csr_addr::MIDELEG);
+                uint32_t mip = get_stored(csr_addr::MIP);
                 // Only SSIP is writable through sip (STIP/SEIP are read-only
                 // in the S-mode view), and only when delegated to S.
                 uint32_t wmask = MI_SSI & deleg;
@@ -544,9 +614,7 @@ public:
                 break;
             }
             case csr_addr::STVEC: {
-                uint32_t mode = value & 0x3;
-                if (mode > 1) mode = 0;
-                csrs[csr_addr::STVEC] = (value & ~0x3u) | mode;
+                csrs[csr_addr::STVEC] = legalize_tvec(value);
                 break;
             }
             case csr_addr::SEPC:
@@ -576,7 +644,7 @@ public:
                 break;
             }
             case csr_addr::SCOUNTEREN:
-                csrs[csr_addr::SCOUNTEREN] = value;
+                csrs[csr_addr::SCOUNTEREN] = value & 0x7u;
                 break;
 
 
@@ -587,12 +655,35 @@ public:
     }
     
     // Raw backdoor access for initialization and state load/save.
-    // Bypasses legalization and aliasing (except that fflags/frm have no
-    // storage of their own).
+    // set() bypasses legalization and write callbacks.
+    // get() bypasses read callbacks, while resolving architectural aliases
+    // (sstatus/sie/sip/fflags/frm/cycle/time/instret and external SEIP) so
+    // callers inspecting CSR state never get stale zeros.
     void set(uint16_t addr, uint32_t value) { csrs[addr] = value; }
     uint32_t get(uint16_t addr) const {
-        auto it = csrs.find(addr);
-        return (it != csrs.end()) ? it->second : 0;
+        switch (addr) {
+            case csr_addr::FFLAGS:   return get_stored(csr_addr::FCSR) & 0x1F;
+            case csr_addr::FRM:      return (get_stored(csr_addr::FCSR) >> 5) & 0x7;
+            case csr_addr::CYCLE:    return get_stored(csr_addr::MCYCLE);
+            case csr_addr::CYCLEH:   return get_stored(csr_addr::MCYCLEH);
+            case csr_addr::TIME:     return get_stored(csr_addr::MCYCLE);
+            case csr_addr::TIMEH:    return get_stored(csr_addr::MCYCLEH);
+            case csr_addr::INSTRET:  return get_stored(csr_addr::MINSTRET);
+            case csr_addr::INSTRETH: return get_stored(csr_addr::MINSTRETH);
+            case csr_addr::MSTATUS: {
+                uint32_t ms = get_stored(csr_addr::MSTATUS);
+                return (ms & ~MSTATUS_SD) | compute_sd(ms);
+            }
+            case csr_addr::SSTATUS: {
+                uint32_t ms = get_stored(csr_addr::MSTATUS);
+                ms = (ms & ~MSTATUS_SD) | compute_sd(ms);
+                return ms & SSTATUS_READ_MASK;
+            }
+            case csr_addr::MIP:      return effective_mip(get_stored(csr_addr::MIP));
+            case csr_addr::SIE:      return get_stored(csr_addr::MIE) & get_stored(csr_addr::MIDELEG);
+            case csr_addr::SIP:      return effective_mip(get_stored(csr_addr::MIP)) & get_stored(csr_addr::MIDELEG);
+            default:                 return get_stored(addr);
+        }
     }
     
     void reset() {
@@ -730,6 +821,20 @@ public:
             result.error = "CSR does not exist";
             return result;
         }
+
+        // Floating-point CSRs (fflags/frm/fcsr) are illegal to access when
+        // mstatus.FS == 0 (Off), per priv spec v1.12 §3.1.6.6.
+        bool is_fp_csr = (instr.csr == csr_addr::FFLAGS ||
+                          instr.csr == csr_addr::FRM ||
+                          instr.csr == csr_addr::FCSR);
+        if (is_fp_csr && !csrs.is_fp_enabled()) {
+            result.valid = false;
+            result.exception = true;
+            result.exception_cause = exception::ILLEGAL_INSTRUCTION;
+            result.trap_value = instr.raw;
+            result.error = "FP CSR access with mstatus.FS == 0";
+            return result;
+        }
         
         if (!csrs.can_read(instr.csr)) {
             result.valid = false;
@@ -815,6 +920,7 @@ public:
         // Write CSR
         if (will_write) {
             csrs.write(instr.csr, new_val);
+            if (is_fp_csr) csrs.mark_fs_dirty();
             result.csr_written = true;
         }
         result.new_csr_value = new_val;
@@ -851,6 +957,7 @@ inline std::string csr_name(uint16_t addr) {
         case csr_addr::SIE:        return "sie";
         case csr_addr::STVEC:      return "stvec";
         case csr_addr::SCOUNTEREN: return "scounteren";
+        case csr_addr::SENVCFG:    return "senvcfg";
         case csr_addr::SSCRATCH:   return "sscratch";
         case csr_addr::SEPC:       return "sepc";
         case csr_addr::SCAUSE:     return "scause";
@@ -860,12 +967,15 @@ inline std::string csr_name(uint16_t addr) {
         
         // Machine CSRs
         case csr_addr::MSTATUS:    return "mstatus";
+        case csr_addr::MSTATUSH:   return "mstatush";
         case csr_addr::MISA:       return "misa";
         case csr_addr::MEDELEG:    return "medeleg";
         case csr_addr::MIDELEG:    return "mideleg";
         case csr_addr::MIE:        return "mie";
         case csr_addr::MTVEC:      return "mtvec";
         case csr_addr::MCOUNTEREN: return "mcounteren";
+        case csr_addr::MENVCFG:    return "menvcfg";
+        case csr_addr::MENVCFGH:   return "menvcfgh";
         case csr_addr::MSCRATCH:   return "mscratch";
         case csr_addr::MEPC:       return "mepc";
         case csr_addr::MCAUSE:     return "mcause";
@@ -875,6 +985,7 @@ inline std::string csr_name(uint16_t addr) {
         case csr_addr::MARCHID:    return "marchid";
         case csr_addr::MIMPID:     return "mimpid";
         case csr_addr::MHARTID:    return "mhartid";
+        case csr_addr::MCONFIGPTR: return "mconfigptr";
         case csr_addr::MCYCLE:     return "mcycle";
         case csr_addr::MINSTRET:   return "minstret";
         case csr_addr::MCYCLEH:    return "mcycleh";

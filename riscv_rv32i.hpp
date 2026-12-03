@@ -726,7 +726,8 @@ inline std::string DecodedInstr::mnemonic() const {
         case InstrType::EBREAK:     return "ebreak";
         case InstrType::MRET:       return "mret";
         case InstrType::SRET:       return "sret";
-        case InstrType::SFENCE_VMA: return "sfence.vma";
+        case InstrType::SFENCE_VMA:
+            return std::string("sfence.vma ") + rs1_s + ", " + rs2_s;
         case InstrType::WFI:        return "wfi";
         case InstrType::FENCE:      return "fence";
         case InstrType::ILLEGAL:    return "ILLEGAL";

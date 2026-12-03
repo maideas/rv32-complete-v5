@@ -524,7 +524,7 @@ inline std::string DecodedInstr::mnemonic() const {
         case InstrType::C_JAL:      return std::string("c.jal ") + std::to_string(imm);
         case InstrType::C_LI:       return std::string("c.li ") + rd_s + ", " + std::to_string(imm);
         case InstrType::C_ADDI16SP: return std::string("c.addi16sp sp, ") + std::to_string(imm);
-        case InstrType::C_LUI:      return std::string("c.lui ") + rd_s + ", " + std::to_string(imm >> 12);
+        case InstrType::C_LUI:      return std::string("c.lui ") + rd_s + ", " + std::to_string(static_cast<uint32_t>(imm) >> 12);
         case InstrType::C_SRLI:     return std::string("c.srli ") + rd_s + ", " + std::to_string(imm);
         case InstrType::C_SRAI:     return std::string("c.srai ") + rd_s + ", " + std::to_string(imm);
         case InstrType::C_ANDI:     return std::string("c.andi ") + rd_s + ", " + std::to_string(imm);

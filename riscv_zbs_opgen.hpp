@@ -169,6 +169,17 @@ private:
     };
     
     static constexpr size_t NUM_INSTR_TYPES = static_cast<size_t>(InstrType::COUNT);
+    static constexpr uint64_t VALID_MASK = (1ull << NUM_INSTR_TYPES) - 1;
+
+    template<size_t N>
+    InstrType pick_enabled(const InstrType (&list)[N]) {
+        for (int tries = 0; tries < 8; tries++) {
+            InstrType t = list[rng.range(0, N - 1)];
+            if (is_enabled(t)) return t;
+        }
+        for (InstrType t : list) if (is_enabled(t)) return t;
+        return InstrType::COUNT;
+    }
     
 public:
     explicit OpcodeGenerator(uint32_t seed = std::random_device{}()) : rng(seed) {}
@@ -192,8 +203,9 @@ public:
     
     // Generate a random Zbs instruction, uniformly over the ENABLED types
     uint32_t generate_random() {
-        uint64_t m = enabled_ ? enabled_ : groups::ALL;
-        if (m == groups::ALL) {
+        uint64_t m = enabled_ & VALID_MASK;
+        if (m == 0) m = VALID_MASK;
+        if (m == VALID_MASK) {
             size_t idx = rng.range(0, NUM_INSTR_TYPES - 1);
             return generators[idx](rng);
         }
@@ -203,26 +215,29 @@ public:
         }
     }
     
-    // Category generators
+    // Category generators (honor the enable mask with fallback to enabled set)
     uint32_t generate_register_variant() {
         static const InstrType types[] = { 
             InstrType::BSET, InstrType::BCLR, InstrType::BINV, InstrType::BEXT 
         };
-        return generate(types[rng.range(0, 3)]);
+        InstrType t = pick_enabled(types);
+        return (t == InstrType::COUNT) ? generate_random() : generate(t);
     }
     
     uint32_t generate_immediate_variant() {
         static const InstrType types[] = { 
             InstrType::BSETI, InstrType::BCLRI, InstrType::BINVI, InstrType::BEXTI 
         };
-        return generate(types[rng.range(0, 3)]);
+        InstrType t = pick_enabled(types);
+        return (t == InstrType::COUNT) ? generate_random() : generate(t);
     }
     
     uint32_t generate_set_clear() {
         static const InstrType types[] = { 
             InstrType::BSET, InstrType::BSETI, InstrType::BCLR, InstrType::BCLRI 
         };
-        return generate(types[rng.range(0, 3)]);
+        InstrType t = pick_enabled(types);
+        return (t == InstrType::COUNT) ? generate_random() : generate(t);
     }
     
     std::vector<uint32_t> generate_sequence(size_t n) {

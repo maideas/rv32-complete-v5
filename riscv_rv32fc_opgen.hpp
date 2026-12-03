@@ -1,5 +1,5 @@
 /*******************************************************************************
- * RISC-V RV32FC Random Opcode Generator (Zfc)
+ * RISC-V RV32FC Random Opcode Generator (Zcf)
  * 
  * Generates valid, random 16-bit compressed floating-point instructions
  * with all fields randomized within legal bounds.
@@ -174,6 +174,7 @@ private:
     };
     
     static constexpr size_t NUM_INSTR_TYPES = static_cast<size_t>(InstrType::COUNT);
+    static constexpr uint64_t VALID_MASK = (1ull << NUM_INSTR_TYPES) - 1;
 
     // chance()-based pick between two types honoring the mask
     uint16_t pick2(GeneratorFunc a, InstrType ta, GeneratorFunc b, InstrType tb) {
@@ -206,8 +207,9 @@ public:
     
     // Generate a random Zcf instruction, uniformly over the ENABLED types
     uint16_t generate_random() {
-        uint64_t m = enabled_ ? enabled_ : groups::ALL;
-        if (m == groups::ALL) {
+        uint64_t m = enabled_ & VALID_MASK;
+        if (m == 0) m = VALID_MASK;
+        if (m == VALID_MASK) {
             size_t idx = rng.range(0, NUM_INSTR_TYPES - 1);
             return generators[idx](rng);
         }

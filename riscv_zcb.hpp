@@ -339,7 +339,7 @@ inline std::string DecodedInstr::mnemonic() const {
 // ============================================================================
 
 namespace encode {
-    // C.LBU: 100 | 000 | rs1' | uimm[1] | uimm[0] | rd' | 00
+    // C.LBU: 100 | 000 | rs1' | uimm[0] | uimm[1] | rd' | 00
     inline uint16_t c_lbu(uint8_t rd, uint8_t rs1, uint32_t uimm) {
         return 0b00 |
                (((rd - 8) & 0x7) << 2) |
@@ -365,7 +365,7 @@ namespace encode {
         return c_lhu(rd, rs1, uimm) | (1u << 6);
     }
     
-    // C.SB: 100 | 010 | rs1' | uimm[1] | uimm[0] | rs2' | 00
+    // C.SB: 100 | 010 | rs1' | uimm[0] | uimm[1] | rs2' | 00
     inline uint16_t c_sb(uint8_t rs2, uint8_t rs1, uint32_t uimm) {
         return 0b00 |
                (((rs2 - 8) & 0x7) << 2) |

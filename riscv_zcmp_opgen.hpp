@@ -148,6 +148,7 @@ private:
     };
     
     static constexpr size_t NUM_INSTR_TYPES = static_cast<size_t>(InstrType::COUNT);
+    static constexpr uint64_t VALID_MASK = (1ull << NUM_INSTR_TYPES) - 1;
 
     template<size_t N>
     InstrType pick_enabled(const InstrType (&list)[N]) {
@@ -181,8 +182,9 @@ public:
     
     // Generate a random Zcmp instruction, uniformly over the ENABLED types
     uint16_t generate_random() {
-        uint64_t m = enabled_ ? enabled_ : groups::ALL;
-        if (m == groups::ALL) {
+        uint64_t m = enabled_ & VALID_MASK;
+        if (m == 0) m = VALID_MASK;
+        if (m == VALID_MASK) {
             size_t idx = rng.range(0, NUM_INSTR_TYPES - 1);
             return generators[idx](rng);
         }

@@ -129,10 +129,10 @@ public:
  */
 class Executor {
 public:
-    using FenceCallback = void(*)();
+    using FenceCallback = std::function<void()>;
     
 private:
-    FenceCallback on_fence_i = nullptr;
+    FenceCallback on_fence_i;
     
 public:
     void set_fence_callback(FenceCallback cb) {

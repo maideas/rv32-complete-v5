@@ -495,6 +495,11 @@ inline uint16_t gen_c_addi_x0_hint(RNG& rng) {
     return 0b01 | ((nzimm & 0x1F) << 2) | (((nzimm >> 5) & 0x1) << 12);
 }
 
+// C.ADDI rd, 0 (rd != x0, imm = 0)
+inline uint16_t gen_c_addi_imm0_hint(RNG& rng) {
+    return 0b01 | (rng.reg_nz() << 7);
+}
+
 // C.LI x0, imm (any immediate)
 inline uint16_t gen_c_li_x0_hint(RNG& rng) {
     int32_t imm = rng.imm6();
@@ -538,7 +543,7 @@ inline uint16_t gen_c_srai64_hint(RNG& rng) {
 }
 
 enum class HintType {
-    C_ADDI_X0, C_LI_X0, C_LUI_X0, C_MV_X0, C_ADD_X0,
+    C_ADDI_X0, C_ADDI_IMM0, C_LI_X0, C_LUI_X0, C_MV_X0, C_ADD_X0,
     C_SLLI_X0, C_SLLI64, C_SRLI64, C_SRAI64,
     COUNT
 };
@@ -584,7 +589,7 @@ enum class InstrType {
     COUNT
 };
 
-// Bits for the enable mask: types occupy bits 0-26, HINT families 27-35
+// Bits for the enable mask: types occupy bits 0-26, HINT families 27-36
 constexpr uint64_t type_bit(InstrType t) { return 1ull << static_cast<unsigned>(t); }
 constexpr uint64_t hint_bit(HintType t) { return 1ull << (27 + static_cast<unsigned>(t)); }
 
@@ -598,7 +603,7 @@ namespace groups {
     constexpr uint64_t C_SYSTEM = type_bit(InstrType::C_EBREAK);
     constexpr uint64_t C_TYPES = (1ull << 27) - 1;
     constexpr uint64_t C_ALU   = C_TYPES ^ (C_MEM | C_FLOW | C_SYSTEM);
-    constexpr uint64_t HINTS   = 0x1FFull << 27;
+    constexpr uint64_t HINTS   = 0x3FFull << 27;
     constexpr uint64_t ALL     = ~0ull;
 }
 
@@ -632,7 +637,7 @@ private:
 
     using HintGeneratorFunc = uint16_t(*)(RNG&);
     static constexpr HintGeneratorFunc hint_generators[] = {
-        gen_c_addi_x0_hint, gen_c_li_x0_hint, gen_c_lui_x0_hint,
+        gen_c_addi_x0_hint, gen_c_addi_imm0_hint, gen_c_li_x0_hint, gen_c_lui_x0_hint,
         gen_c_mv_x0_hint, gen_c_add_x0_hint, gen_c_slli_x0_hint,
         gen_c_slli64_hint, gen_c_srli64_hint, gen_c_srai64_hint
     };
@@ -691,7 +696,8 @@ public:
     // (executes as NOP; valid, not illegal). If no hint family is
     // enabled, falls back to generate_random().
     uint16_t generate_hint() {
-        uint64_t h = (enabled_ ? enabled_ : groups::ALL) & groups::HINTS;
+        uint64_t valid = enabled_ & (groups::C_TYPES | groups::HINTS);
+        uint64_t h = (valid ? valid : (groups::C_TYPES | groups::HINTS)) & groups::HINTS;
         if (h == groups::HINTS)
             return hint_generators[rng.range(0, NUM_HINT_TYPES - 1)](rng);
         if (h == 0) return generate_random();

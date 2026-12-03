@@ -913,6 +913,132 @@ static void test_rv32f() {
         CHECK(r.trap);
         PASS();
     }
+    {
+        TEST("SoftFloat: FNMADD/FNMSUB negate before rounding (RUP/RDN + zero sign)");
+        auto sys = make_sys();
+        // -(1.0 * 1.0) - 1e-10 = -1.0000000001; RUP toward +inf MUST be -1.0 (0xBF800000).
+        sys.cpu.fregs.write(1, 1.0f);
+        sys.cpu.fregs.write(2, 1.0f);
+        sys.cpu.fregs.write(3, 1e-10f);
+        sys.memory.write32(0, rv32f::encode::fnmadd_s(4, 1, 2, 3, 0b011)); // RUP
+        sys.step();
+        CHECK_EQ(sys.cpu.fregs.read_bits(4), 0xBF800000u);
+
+        // -(1.0 * 1.0) + 1e-10 = -0.9999999999; RDN toward -inf MUST be -1.0 (0xBF800000).
+        sys.memory.write32(4, rv32f::encode::fnmsub_s(5, 1, 2, 3, 0b010)); // RDN
+        sys.step();
+        CHECK_EQ(sys.cpu.fregs.read_bits(5), 0xBF800000u);
+
+        // Exact cancellation under RDN must produce -0.0 (0x80000000): -(1*1) - (-1) = 0
+        sys.cpu.fregs.write(3, -1.0f);
+        sys.memory.write32(8, rv32f::encode::fnmadd_s(6, 1, 2, 3, 0b010)); // RDN
+        sys.step();
+        CHECK_EQ(sys.cpu.fregs.read_bits(6), 0x80000000u);
+        PASS();
+    }
+    {
+        TEST("SoftFloat: RMM exact ties (FADD, FMUL, FMA, FCVT.S.W/WU)");
+        auto sys = make_sys();
+        // FCVT.S.W: 2^24 + 1 = 0x01000001 is exact tie between 2^24 and 2^24+2
+        // RNE -> 0x4B800000, RMM -> 0x4B800001
+        sys.cpu.regs.write(1, 0x01000001u);
+        sys.memory.write32(0, rv32f::encode::fcvt_s_w(1, 1, 0b000));  // RNE
+        sys.memory.write32(4, rv32f::encode::fcvt_s_w(2, 1, 0b100));  // RMM
+        sys.memory.write32(8, rv32f::encode::fcvt_s_wu(3, 1, 0b100)); // RMM
+        sys.run(3);
+        CHECK_EQ(sys.cpu.fregs.read_bits(1), 0x4B800000u);
+        CHECK_EQ(sys.cpu.fregs.read_bits(2), 0x4B800001u);
+        CHECK_EQ(sys.cpu.fregs.read_bits(3), 0x4B800001u);
+
+        // Negative tie: -(2^24 + 1) -> RMM rounds away from zero to -(2^24 + 2)
+        sys.cpu.regs.write(2, static_cast<uint32_t>(-0x01000001));
+        sys.memory.write32(12, rv32f::encode::fcvt_s_w(4, 2, 0b100));
+        sys.step();
+        CHECK_EQ(sys.cpu.fregs.read_bits(4), 0xCB800001u);
+
+        // FADD.S exact tie: 2.0 + 2^-23 -> RNE=0x40000000, RMM=0x40000001
+        sys.cpu.fregs.write_bits(5, 0x40000000u);
+        sys.cpu.fregs.write_bits(6, 0x34000000u);
+        sys.memory.write32(16, rv32f::encode::fadd_s(7, 5, 6, 0b000)); // RNE
+        sys.memory.write32(20, rv32f::encode::fadd_s(8, 5, 6, 0b100)); // RMM
+        sys.run(2);
+        CHECK_EQ(sys.cpu.fregs.read_bits(7), 0x40000000u);
+        CHECK_EQ(sys.cpu.fregs.read_bits(8), 0x40000001u);
+        PASS();
+    }
+    {
+        TEST("SoftFloat: IEEE 754-2008 after-rounding tininess & FMA(0,inf,qNaN)");
+        auto sys = make_sys();
+        // (1 + 2^-23)*2^-126 * (1 - 2^-23) = (1 - 2^-46)*2^-126:
+        // tiny before rounding, NOT tiny after rounding -> 0x00800000, NX=1, UF=0.
+        sys.cpu.fregs.write_bits(1, 0x00800001u);
+        sys.cpu.fregs.write_bits(2, 0x3F7FFFFEu);
+        sys.memory.write32(0, rv32f::encode::fmul_s(3, 1, 2, 0b000));
+        sys.step();
+        CHECK_EQ(sys.cpu.fregs.read_bits(3), 0x00800000u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS), 0x01u); // NX only, no UF
+
+        // 2^-126 * (1 - 2^-24) = (2 - 2^-23)*2^-127:
+        // tiny even after 24-bit unbounded rounding -> 0x00800000, NX=1, UF=1.
+        sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+        sys.cpu.fregs.write_bits(1, 0x00800000u);
+        sys.cpu.fregs.write_bits(2, 0x3F7FFFFFu);
+        sys.memory.write32(4, rv32f::encode::fmul_s(3, 1, 2, 0b000));
+        sys.step();
+        CHECK_EQ(sys.cpu.fregs.read_bits(3), 0x00800000u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS), 0x03u); // UF | NX
+
+        // FMADD(0, +inf, qNaN) must raise NV=1 and return canonical qNaN
+        sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+        sys.cpu.fregs.write_bits(1, 0x00000000u);
+        sys.cpu.fregs.write_bits(2, 0x7F800000u);
+        sys.cpu.fregs.write_bits(3, 0x7FC00000u);
+        sys.memory.write32(8, rv32f::encode::fmadd_s(4, 1, 2, 3, 0b000));
+        sys.step();
+        CHECK_EQ(sys.cpu.fregs.read_bits(4), 0x7FC00000u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS), 0x10u); // NV
+        PASS();
+    }
+    {
+        TEST("mstatus.FS tracking: Off traps F/Zcf/fcsr, state writes mark Dirty/SD");
+        auto sys = make_sys();
+        // Reset default: FS = Initial (01), SD = 0
+        uint32_t ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
+        CHECK_EQ((ms >> 13) & 3u, 1u);
+        CHECK_EQ(ms & zicsr::CSRFile::MSTATUS_SD, 0u);
+
+        // Set FS = Clean (10): non-modifying FSW / FCLASS / csrr fcsr keep Clean
+        sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS, 2u << 13);
+        sys.cpu.regs.write(2, 0x200);
+        sys.memory.write32(0, rv32f::encode::fsw(1, 2, 0));
+        sys.memory.write32(4, rv32f::encode::fclass_s(3, 1));
+        sys.memory.write32(8, zicsr::encode::csrr(4, zicsr::csr_addr::FCSR));
+        sys.run(3);
+        ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
+        CHECK_EQ((ms >> 13) & 3u, 2u);
+        CHECK_EQ(ms & zicsr::CSRFile::MSTATUS_SD, 0u);
+
+        // Modifying FP state (FLW or FADD.S) transitions FS -> Dirty (11), SD = 1
+        sys.memory.write32(12, rv32f::encode::flw(1, 2, 0));
+        sys.step();
+        ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
+        CHECK_EQ((ms >> 13) & 3u, 3u);
+        CHECK(ms & zicsr::CSRFile::MSTATUS_SD);
+
+        // Set FS = Off (00): F, Zcf, and fcsr/fflags/frm accesses must all trap
+        sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS, 0);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS) & zicsr::CSRFile::MSTATUS_FS, 0u);
+        sys.cpu.pc = 0x100;
+        auto r = sys.cpu.step(sys.memory, rv32f::encode::fadd_s(1, 2, 3));
+        CHECK(r.trap); CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        sys.cpu.pc = 0x100;
+        r = sys.cpu.step(sys.memory, rv32fc::encode::c_flwsp(1, 0));
+        CHECK(r.trap); CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        sys.cpu.pc = 0x100;
+        r = sys.cpu.step(sys.memory, zicsr::encode::csrr(1, zicsr::csr_addr::FCSR));
+        CHECK(r.trap); CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        PASS();
+    }
 }
 
 // ============================================================================
@@ -1541,14 +1667,17 @@ static void test_zicsr() {
         PASS();
     }
     {
-        TEST("mstatus WARL: MIE/MPIE writable; MPP=11, FS=11, SD=1 hardwired");
+        TEST("mstatus WARL: MIE/MPIE/FS writable; MPP=11 hardwired; SD tracks FS==11");
         auto sys = make_sys();
         sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS, 0xFFFFFFFF);
         uint32_t ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
         CHECK_EQ(ms, (1u << 3) | (1u << 7) | (3u << 11) | (3u << 13) | (1u << 31));
         sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS, 0);
         ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
-        CHECK_EQ(ms, (3u << 11) | (3u << 13) | (1u << 31));  // hardwired remains
+        CHECK_EQ(ms, (3u << 11));  // only MPP=11 hardwired; FS=00 clears SD
+        sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS, 2u << 13); // FS = Clean
+        ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
+        CHECK_EQ(ms, (3u << 11) | (2u << 13)); // SD remains 0
         PASS();
     }
     {
@@ -1683,6 +1812,10 @@ static void test_zicsr() {
         auto sys = make_sys();
         zicsr::opgen::OpcodeGenerator gen(1234);
         for (int i = 0; i < 3000; i++) {
+            // Keep mstatus.FS != Off so random mstatus writes don't disable FP CSRs.
+            uint32_t ms = sys.cpu.csrs.get(zicsr::csr_addr::MSTATUS);
+            if ((ms & zicsr::CSRFile::MSTATUS_FS) == 0)
+                sys.cpu.csrs.set(zicsr::csr_addr::MSTATUS, ms | (1u << 13));
             uint32_t op = gen.generate_random();
             sys.cpu.pc = 0;
             sys.memory.write32(0, op);
@@ -1693,6 +1826,83 @@ static void test_zicsr() {
                 g_failures++;
                 return;
             }
+        }
+        PASS();
+    }
+    {
+        TEST("Explicit CSRW to minstret/mcycle does not double-increment");
+        auto sys = make_sys();
+        sys.cpu.regs.write(1, 100);
+        sys.cpu.regs.write(2, 500);
+        sys.memory.write32(0, zicsr::encode::csrw(zicsr::csr_addr::MINSTRET, 1));
+        sys.memory.write32(4, zicsr::encode::csrr(3, zicsr::csr_addr::MINSTRET));
+        sys.memory.write32(8, zicsr::encode::csrw(zicsr::csr_addr::MCYCLE, 2));
+        sys.step();
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MINSTRET), 100u);
+        sys.step();
+        CHECK_EQ(sys.cpu.regs.read(3), 100u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MINSTRET), 101u); // read-only CSRRS increments
+        sys.step();
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MCYCLE), 500u);
+        PASS();
+    }
+    {
+        TEST("CSRFile::get() resolves aliases; write_callback ignores reset/traps");
+        CPUConfig cfg;
+        cfg.enable_s_mode = true;
+        cfg.enable_u_mode = true;
+        auto sys = make_sys(4096, cfg);
+        int wr_calls = 0;
+        sys.cpu.csrs.set_write_callback([&](uint16_t, uint32_t) { wr_calls++; });
+        sys.cpu.reset();
+        CHECK_EQ(wr_calls, 0);   // reset must not fire write_callback
+
+        // Trigger a synchronous trap (ECALL): trap CSR updates bypass write_callback
+        sys.memory.write32(0, 0x00000073u);
+        sys.step();
+        CHECK_EQ(wr_calls, 0);
+
+        // get() resolves aliases (sstatus, fflags, frm, cycle, sie, sip)
+        sys.cpu.csrs.write(zicsr::csr_addr::FCSR, 0xA5u);
+        CHECK_EQ(sys.cpu.csrs.get(zicsr::csr_addr::FFLAGS), 0x05u);
+        CHECK_EQ(sys.cpu.csrs.get(zicsr::csr_addr::FRM), 0x05u);
+        sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS,
+                           zicsr::CSRFile::MSTATUS_SIE | zicsr::CSRFile::MSTATUS_FS);
+        CHECK_EQ(sys.cpu.csrs.get(zicsr::csr_addr::SSTATUS),
+                 zicsr::CSRFile::MSTATUS_SIE | zicsr::CSRFile::MSTATUS_FS |
+                 zicsr::CSRFile::MSTATUS_SD);
+        CHECK_EQ(sys.cpu.csrs.get(zicsr::csr_addr::CYCLE),
+                 sys.cpu.csrs.get(zicsr::csr_addr::MCYCLE));
+
+        // csr_name covers Priv-1.12 CSRs
+        CHECK(zicsr::csr_name(zicsr::csr_addr::MSTATUSH) == "mstatush");
+        CHECK(zicsr::csr_name(zicsr::csr_addr::MENVCFG) == "menvcfg");
+        CHECK(zicsr::csr_name(zicsr::csr_addr::MENVCFGH) == "menvcfgh");
+        CHECK(zicsr::csr_name(zicsr::csr_addr::MCONFIGPTR) == "mconfigptr");
+        CHECK(zicsr::csr_name(zicsr::csr_addr::SENVCFG) == "senvcfg");
+        PASS();
+    }
+    {
+        TEST("Config prerequisites: C=false hides jvt; S=true implies U=true");
+        {
+            CPUConfig cfg;
+            cfg.enable_c_extension = false; // enable_zcmt left true by default
+            auto sys = make_sys(4096, cfg);
+            CHECK(!sys.cpu.csrs.exists(zicsr::csr_addr::JVT));
+            // Misaligned PC fetch raises INSTR_ADDR_MISALIGNED
+            sys.cpu.pc = 2;
+            auto r = sys.step();
+            CHECK(r.trap);
+            CHECK_EQ(r.trap_cause, exception::INSTR_ADDR_MISALIGNED);
+            CHECK_EQ(r.trap_value, 2u);
+        }
+        {
+            CPUConfig cfg;
+            cfg.enable_s_mode = true;
+            cfg.enable_u_mode = false;
+            auto sys = make_sys(4096, cfg);
+            CHECK(sys.cpu.csrs.has_u_mode());
+            CHECK(sys.cpu.csrs.read(zicsr::csr_addr::MISA) & (1u << 20)); // U bit set
         }
         PASS();
     }
@@ -1809,33 +2019,44 @@ static void test_traps_interrupts() {
         PASS();
     }
     {
-        TEST("Writable mip bits (MSIP/SSIP) via CSR writes; external bits read-only");
+        TEST("mip.MSIP/MTIP/MEIP are read-only in mip; driven via interrupt lines");
         auto sys = make_sys();
         sys.cpu.csrs.write(zicsr::csr_addr::MIP, 0xFFFFFFFF);
-        // Without S-mode only MSIP is writable.
-        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), zicsr::CSRFile::MI_MSI);
-        sys.cpu.csrs.write(zicsr::csr_addr::MIP, 0);
+        // Without S-mode, no mip bits are software-writable via CSR write (priv 1.12 §3.1.9).
         CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), 0u);
         sys.cpu.set_software_interrupt(true);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), zicsr::CSRFile::MI_MSI);
+        sys.cpu.csrs.write(zicsr::csr_addr::MIP, 0); // cannot clear MSIP via CSR write
         CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), zicsr::CSRFile::MI_MSI);
         sys.cpu.set_software_interrupt(false);
         CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), 0u);
         PASS();
     }
     {
-        TEST("mip STIP/SEIP are M-writable with S mode; sip writes only SSIP");
+        TEST("mip SSIP/STIP/SEIP M-writable with S; SEIP ORs ext pin & sw bit");
         CPUConfig cfg;
         cfg.enable_s_mode = true;
         cfg.enable_u_mode = true;
         auto sys = make_sys(4096, cfg);
-        // Priv spec: MSIP/SSIP/STIP/SEIP are software-writable in mip when
-        // S-mode exists; MTIP/MEIP stay read-only (platform-driven).
+        // Priv 1.12 §3.1.9: SSIP/STIP/SEIP are M-writable in mip; MSIP/MTIP/MEIP RO.
         sys.cpu.csrs.write(zicsr::csr_addr::MIP, 0xFFFFFFFFu);
         CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP),
-                 zicsr::CSRFile::MI_MSI | zicsr::CSRFile::MI_SSI |
-                 zicsr::CSRFile::MI_STI | zicsr::CSRFile::MI_SEI);
+                 zicsr::CSRFile::MI_SSI | zicsr::CSRFile::MI_STI |
+                 zicsr::CSRFile::MI_SEI);
         sys.cpu.csrs.write(zicsr::csr_addr::MIP, 0);
         CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), 0u);
+
+        // SEIP logical-OR semantics: external pin and software bit are independent
+        sys.cpu.set_supervisor_external_interrupt(true);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), zicsr::CSRFile::MI_SEI);
+        sys.cpu.csrs.write(zicsr::csr_addr::MIP, 0); // clearing sw bit must NOT clear ext pin
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), zicsr::CSRFile::MI_SEI);
+        sys.cpu.csrs.write(zicsr::csr_addr::MIP, zicsr::CSRFile::MI_SEI); // also set sw bit
+        sys.cpu.set_supervisor_external_interrupt(false); // dropping ext pin preserves sw bit
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), zicsr::CSRFile::MI_SEI);
+        sys.cpu.csrs.write(zicsr::csr_addr::MIP, 0);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIP), 0u);
+
         // Delegate all S interrupts; a sip write of SSI|STI|SEI must only
         // set SSIP (STIP/SEIP are read-only in the S-mode view of mip).
         sys.cpu.csrs.write(zicsr::csr_addr::MIDELEG,
@@ -2468,24 +2689,30 @@ static void test_supervisor_user_mode() {
     }
 
     {
-        TEST("M-target interrupts beat delegated S-target interrupts");
+        TEST("M-target interrupts beat delegated S-target; mideleg masks M bits");
         auto sys = make_sys(4096, su_cfg);
         sys.cpu.csrs.write(zicsr::csr_addr::MTVEC, 0x800u);
         sys.cpu.csrs.write(zicsr::csr_addr::STVEC, 0x900u);
-        // Delegate MEI to S mode; MSI stays M-targeted. Pend both in S mode.
-        sys.cpu.csrs.write(zicsr::csr_addr::MIDELEG, zicsr::CSRFile::MI_MEI);
+        // Priv 1.12 §3.1.8: M-level interrupt bits (MEI/MSI/MTI) are RO-0 in mideleg.
+        sys.cpu.csrs.write(zicsr::csr_addr::MIDELEG, 0xFFFFFFFFu);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MIDELEG),
+                 zicsr::CSRFile::MI_SSI | zicsr::CSRFile::MI_STI |
+                 zicsr::CSRFile::MI_SEI);
+        // Delegate SEI (code 9, higher cause priority) to S mode; leave STI
+        // (code 5, lower cause priority) M-targeted. Pend both in S mode.
+        sys.cpu.csrs.write(zicsr::csr_addr::MIDELEG, zicsr::CSRFile::MI_SEI);
         sys.cpu.csrs.write(zicsr::csr_addr::MIE,
-                           zicsr::CSRFile::MI_MEI | zicsr::CSRFile::MI_MSI);
+                           zicsr::CSRFile::MI_SEI | zicsr::CSRFile::MI_STI);
         enter_mode(sys, PrivilegeLevel::SUPERVISOR, 0x100u);
         uint32_t ms = sys.cpu.csrs.get(zicsr::csr_addr::MSTATUS);
         sys.cpu.csrs.set(zicsr::csr_addr::MSTATUS,
                          ms | zicsr::CSRFile::MSTATUS_SIE);
-        sys.cpu.set_external_interrupt(true);    // MEI -> delegated to S
-        sys.cpu.set_software_interrupt(true);    // MSI -> M target
+        sys.cpu.set_supervisor_external_interrupt(true); // SEI -> delegated to S
+        sys.cpu.set_supervisor_timer_interrupt(true);    // STI -> M target
         auto r = sys.step();
         CHECK(r.interrupt);
-        // Despite MEI's higher cause priority, the M-target interrupt wins.
-        CHECK_EQ(r.trap_cause, exception::M_SOFTWARE_INTERRUPT);
+        // Despite SEI's higher cause priority (9 > 5), the M-target STI wins.
+        CHECK_EQ(r.trap_cause, exception::S_TIMER_INTERRUPT);
         CHECK_EQ(sys.cpu.csrs.get_privilege(), PrivilegeLevel::MACHINE);
         CHECK_EQ(sys.cpu.pc, 0x800u);
         PASS();
@@ -2557,12 +2784,13 @@ static void test_supervisor_user_mode() {
                           zicsr::CSRFile::MSTATUS_SUM  |
                           zicsr::CSRFile::MSTATUS_MXR;
         sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS,
-                           s_bits | zicsr::CSRFile::MSTATUS_MIE |
+                           s_bits | zicsr::CSRFile::MSTATUS_FS |
+                           zicsr::CSRFile::MSTATUS_MIE |
                            zicsr::CSRFile::MSTATUS_TVM);
-        // Read subset: S bits plus hardwired FS/SD (F extension enabled).
+        // Read subset: S bits plus FS/SD (F extension enabled).
         CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::SSTATUS),
                  s_bits | zicsr::CSRFile::MSTATUS_FS | zicsr::CSRFile::MSTATUS_SD);
-        // Write subset: only SIE/SPIE/SPP/SUM/MXR are affected.
+        // Write subset: SIE/SPIE/SPP/SUM/MXR/FS are affected; clearing FS clears SD.
         sys.cpu.csrs.write(zicsr::csr_addr::SSTATUS, zicsr::CSRFile::MSTATUS_SPP);
         uint32_t ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
         CHECK(ms & zicsr::CSRFile::MSTATUS_SPP);
@@ -2570,9 +2798,41 @@ static void test_supervisor_user_mode() {
         CHECK(!(ms & zicsr::CSRFile::MSTATUS_SPIE));
         CHECK(!(ms & zicsr::CSRFile::MSTATUS_SUM));
         CHECK(!(ms & zicsr::CSRFile::MSTATUS_MXR));
+        CHECK(!(ms & zicsr::CSRFile::MSTATUS_FS));
+        CHECK(!(ms & zicsr::CSRFile::MSTATUS_SD));
         // Non-subset fields are untouched by the sstatus write.
         CHECK(ms & zicsr::CSRFile::MSTATUS_MIE);
         CHECK(ms & zicsr::CSRFile::MSTATUS_TVM);
+        PASS();
+    }
+    {
+        TEST("M+U mode (no S): MXR=0, TW writable, no medeleg/mideleg; senvcfg/counteren");
+        {
+            CPUConfig u_only;
+            u_only.enable_s_mode = false;
+            u_only.enable_u_mode = true;
+            auto sys = make_sys(4096, u_only);
+            sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS, 0xFFFFFFFFu);
+            uint32_t ms = sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS);
+            CHECK_EQ(ms & zicsr::CSRFile::MSTATUS_MXR, 0u);  // RO-0 without S
+            CHECK(ms & zicsr::CSRFile::MSTATUS_TW);          // writable with U
+            CHECK(ms & zicsr::CSRFile::MSTATUS_MPRV);
+            CHECK(!sys.cpu.csrs.exists(zicsr::csr_addr::MEDELEG));
+            CHECK(!sys.cpu.csrs.exists(zicsr::csr_addr::MIDELEG));
+            CHECK(!sys.cpu.csrs.exists(zicsr::csr_addr::SENVCFG));
+        }
+        {
+            auto sys = make_sys(4096, su_cfg);
+            // senvcfg exists in S mode as WARL all-zero
+            CHECK(sys.cpu.csrs.exists(zicsr::csr_addr::SENVCFG));
+            sys.cpu.csrs.write(zicsr::csr_addr::SENVCFG, 0xFFFFFFFFu);
+            CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::SENVCFG), 0u);
+            // mcounteren/scounteren mask bits 3..31 to 0 (unimplemented HPMs)
+            sys.cpu.csrs.write(zicsr::csr_addr::MCOUNTEREN, 0xFFFFFFFFu);
+            CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MCOUNTEREN), 0x7u);
+            sys.cpu.csrs.write(zicsr::csr_addr::SCOUNTEREN, 0xFFFFFFFFu);
+            CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::SCOUNTEREN), 0x7u);
+        }
         PASS();
     }
 
@@ -2592,12 +2852,13 @@ static void test_supervisor_user_mode() {
         sys.memory.write32(0x100u, csrr_satp);
         CHECK(!sys.step().trap);
 
-        // S mode with TVM=1: illegal instruction.
+        // S mode with TVM=1: illegal instruction (mnemonic still populated).
         sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS, zicsr::CSRFile::MSTATUS_TVM);
         sys.memory.write32(sys.cpu.pc, csrr_satp);
         auto r = sys.step();
         CHECK(r.trap);
         CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        CHECK(!r.mnemonic.empty());
         PASS();
     }
 
@@ -2665,7 +2926,7 @@ static void test_supervisor_user_mode() {
 }
 
 // ============================================================================
-// L. Opcode-injection stepping (step(bus, opcode))
+// L2. Opcode-injection stepping (step(bus, opcode))
 // ============================================================================
 
 // Bus that counts fetch accesses, to prove injection performs none.
@@ -2684,7 +2945,7 @@ public:
 };
 
 static void test_step_opcode_injection() {
-    printf("L. Opcode-injection stepping\n");
+    printf("L2. Opcode-injection stepping\n");
 
     {
         TEST("Injected 32-bit opcode executes without any bus fetch");
@@ -2818,8 +3079,9 @@ static bool is_c_hint(uint16_t w) {
     uint8_t rd = (w >> 7) & 0x1F, rs2 = (w >> 2) & 0x1F;
     uint32_t shamt = ((w >> 2) & 0x1F) | (((w >> 12) & 1) << 5);
     if (op == 0b01) {
-        // c.addi/c.li/c.lui with rd = x0 (incl. c.nop)
+        // c.addi/c.li/c.lui with rd = x0 (incl. c.nop), and c.addi rd!=0, imm=0
         if ((f3 == 0b000 || f3 == 0b010 || f3 == 0b011) && rd == 0) return true;
+        if (f3 == 0b000 && rd != 0 && shamt == 0) return true;
         // c.srli64/c.srai64: shamt = 0 in the funct2 = 00/01 shift slots
         if (f3 == 0b100 && shamt == 0 && ((w >> 10) & 0x3) <= 0b01) return true;
     }
@@ -3126,7 +3388,7 @@ static void test_opgen_coverage() {
         }
         const uint16_t su_csrs[] = {
             0x302, 0x303,                          // medeleg, mideleg
-            0x100, 0x104, 0x105, 0x106,            // sstatus, sie, stvec, scounteren
+            0x100, 0x104, 0x105, 0x106, 0x10A,     // sstatus..scounteren, senvcfg
             0x140, 0x141, 0x142, 0x143, 0x144,     // sscratch..sip
             0x180,                                 // satp
         };
@@ -3144,6 +3406,10 @@ static void test_opgen_coverage() {
         gen.set_s_mode(true);
         gen.set_u_mode(true);
         for (int i = 0; i < 3000; i++) {
+            // Keep mstatus.FS != Off so random mstatus writes don't disable FP CSRs.
+            uint32_t ms = sys.cpu.csrs.get(zicsr::csr_addr::MSTATUS);
+            if ((ms & zicsr::CSRFile::MSTATUS_FS) == 0)
+                sys.cpu.csrs.set(zicsr::csr_addr::MSTATUS, ms | (1u << 13));
             uint32_t op = gen.generate_random();
             sys.cpu.pc = 0;
             sys.memory.write32(0, op);
@@ -3155,10 +3421,26 @@ static void test_opgen_coverage() {
                 return;
             }
         }
+        // Also check set_f_extension(false) / set_zcmt(false) match disabled CPU
+        {
+            CPUConfig fz_off;
+            fz_off.enable_f_extension = false;
+            fz_off.enable_zcmt = false;
+            auto sys2 = make_sys(4096, fz_off);
+            zicsr::opgen::OpcodeGenerator gen2(117);
+            gen2.set_f_extension(false);
+            gen2.set_zcmt(false);
+            for (int i = 0; i < 1000; i++) {
+                uint32_t op = gen2.generate_random();
+                sys2.cpu.pc = 0;
+                sys2.memory.write32(0, op);
+                CHECK(!sys2.step().trap);
+            }
+        }
         PASS();
     }
     {
-        TEST("RV32C opgen: all 9 HINT families decode valid and execute as NOPs");
+        TEST("RV32C opgen: all 10 HINT families decode valid and execute as NOPs");
         rv32c::opgen::OpcodeGenerator g(118);
         rv32c::Decoder dec;
         for (int t = 0; t < (int)rv32c::opgen::HintType::COUNT; t++) {
@@ -3629,7 +3911,7 @@ static void test_opgen_masks() {
         CHECK_EQ(popcount64(rv32m::opgen::groups::DIVIDE), 4u);
         CHECK_EQ(popcount64(rv32f::opgen::groups::FMA), 4u);
         CHECK_EQ(popcount64(rv32c::opgen::groups::C_FLOW), 6u);
-        CHECK_EQ(popcount64(rv32c::opgen::groups::HINTS), 9u);
+        CHECK_EQ(popcount64(rv32c::opgen::groups::HINTS), 10u);
         CHECK_EQ(popcount64(rv32c::opgen::groups::C_ALU), 16u);
         CHECK_EQ(popcount64(rv32c::opgen::groups::C_TYPES &
                             rv32c::opgen::groups::HINTS), 0u);
@@ -3641,6 +3923,73 @@ static void test_opgen_masks() {
                             zcb::opgen::groups::ALU), 0u);
         CHECK_EQ(popcount64(zcmp::opgen::groups::PUSH_POP), 4u);
         CHECK_EQ(popcount64(zcmp::opgen::groups::MOVE), 2u);
+        PASS();
+    }
+    {
+        TEST("Disabling all named groups/types never hangs; Zbb/Zbs/Zifencei masks");
+        // Disabling every named group without clearing groups::ALL previously
+        // left upper bits [63:COUNT] set and caused an infinite loop.
+        {
+            rv32i::opgen::OpcodeGenerator g(601);
+            namespace ig = rv32i::opgen::groups;
+            g.enable_group(ig::UPPER | ig::JUMPS | ig::BRANCHES | ig::LOADS |
+                           ig::STORES | ig::ALU_IMM | ig::SHIFTS | ig::ALU_REG |
+                           ig::FENCE_OP | ig::SYSTEM, false);
+            rv32i::Decoder dec;
+            for (int k = 0; k < 200; k++)
+                CHECK(dec.decode(g.generate_random()).type != rv32i::InstrType::ILLEGAL);
+        }
+        {
+            zbb::opgen::OpcodeGenerator g(602);
+            zbb::Decoder dec;
+            g.enable_group(zbb::opgen::groups::ALL, false);
+            g.enable_group(zbb::opgen::groups::BYTE_OPS);
+            for (int k = 0; k < 200; k++) {
+                // generate_logical() has no enabled members -> falls back to BYTE_OPS
+                auto t = dec.decode(g.generate_logical()).type;
+                CHECK(t == zbb::InstrType::ORC_B || t == zbb::InstrType::REV8);
+            }
+            // Disable all named groups individually -> legalizes to all
+            g.enable_group(zbb::opgen::groups::ALL, true);
+            g.enable_group(zbb::opgen::groups::LOGIC_NEG | zbb::opgen::groups::COUNT_OPS |
+                           zbb::opgen::groups::MINMAX | zbb::opgen::groups::EXTEND |
+                           zbb::opgen::groups::ROTATE | zbb::opgen::groups::BYTE_OPS, false);
+            CHECK(dec.decode(g.generate_random()).type != zbb::InstrType::ILLEGAL);
+        }
+        {
+            zbs::opgen::OpcodeGenerator g(603);
+            zbs::Decoder dec;
+            g.enable_group(zbs::opgen::groups::ALL, false);
+            g.enable_group(zbs::opgen::groups::EXTRACT);
+            for (int k = 0; k < 200; k++) {
+                auto t = dec.decode(g.generate_set_clear()).type;
+                CHECK(t == zbs::InstrType::BEXT || t == zbs::InstrType::BEXTI);
+            }
+        }
+        {
+            zifencei::opgen::OpcodeGenerator g(604);
+            CHECK(g.is_enabled(zifencei::opgen::InstrType::FENCE_I));
+            g.enable_group(zifencei::opgen::groups::ALL, false);
+            CHECK(!g.is_enabled(zifencei::opgen::InstrType::FENCE_I));
+            g.enable(zifencei::opgen::InstrType::FENCE_I, true);
+            CHECK(g.is_enabled(zifencei::opgen::InstrType::FENCE_I));
+            // Also verify zifencei::Executor accepts capturing lambdas
+            zifencei::Executor ex;
+            int fired = 0;
+            ex.set_fence_callback([&]() { fired++; });
+            zifencei::Decoder dec;
+            CHECK(ex.execute(dec.decode(g.generate_random())).valid);
+            CHECK_EQ(fired, 1);
+        }
+        {
+            illegal_opgen::ClassGenerator g(605);
+            namespace ig = illegal_opgen::groups;
+            g.enable_group(ig::CANONICAL | ig::BASE | ig::CSR | ig::FP |
+                           ig::AMO | ig::COMPRESSED, false);
+            const illegal_opgen::ClassInfo* info = nullptr;
+            (void)g.generate_random(info);
+            CHECK(info != nullptr);
+        }
         PASS();
     }
     {
@@ -3800,7 +4149,7 @@ static void test_illegal_opcodes() {
         const uint16_t bad[] = {
             0x0000,   // canonical illegal
             0x6101,   // c.addi16sp nzimm = 0
-            0x6001,   // c.lui x1, 0 (nzimm = 0)
+            0x6001,   // c.lui x0, 0 (nzimm = 0)
             0x4002,   // c.lwsp x0, 0(sp)
             0x8002,   // c.jr x0
         };
@@ -4036,6 +4385,903 @@ static void test_illegal_opcodes() {
     }
 }
 
+// ============================================================================
+// O. Semantic & corner-case completeness
+//    (RV32I, RV32M, RV32A, RV32C, Zbb/Zbs, SoftFloat matrix, Priv/CSR/Zc)
+// ============================================================================
+
+// Helper bus that faults on writes to a configurable read-only range.
+class ReadOnlyRegionBus : public SimpleMemory {
+    uint32_t ro_start_, ro_end_;
+public:
+    ReadOnlyRegionBus(size_t sz, uint32_t ro_start, uint32_t ro_end)
+        : SimpleMemory(sz), ro_start_(ro_start), ro_end_(ro_end) {}
+    void write8(uint32_t a, uint8_t d) override {
+        if (a >= ro_start_ && a < ro_end_) throw BusFault(a);
+        SimpleMemory::write8(a, d);
+    }
+    void write16(uint32_t a, uint16_t d) override {
+        if (a >= ro_start_ && a < ro_end_) throw BusFault(a);
+        SimpleMemory::write16(a, d);
+    }
+    void write32(uint32_t a, uint32_t d) override {
+        if (a >= ro_start_ && a < ro_end_) throw BusFault(a);
+        SimpleMemory::write32(a, d);
+    }
+};
+
+static void test_rv32i_semantics() {
+    printf("O1. RV32I execution semantics\n");
+    using namespace rv32i::opgen;
+
+    {
+        TEST("RV32I ALU R/I ops: arithmetic, logic, signed/unsigned SLT, x0 discard");
+        auto sys = make_sys();
+        sys.cpu.regs.write(1, 0x80000000u);   // INT32_MIN
+        sys.cpu.regs.write(2, 0x7FFFFFFFu);   // INT32_MAX
+        sys.cpu.regs.write(3, 0x00000005u);
+        auto step_op = [&](uint32_t op) {
+            sys.cpu.pc = 0;
+            auto r = sys.cpu.step(sys.memory, op);
+            CHECK(!r.trap);
+        };
+        // ADD wrap, SUB, XOR, OR, AND
+        step_op(encode_r_type(0x00, 2, 1, 0b000, 4, opcode::OP)); // ADD -> 0xFFFFFFFF
+        CHECK_EQ(sys.cpu.regs.read(4), 0xFFFFFFFFu);
+        step_op(encode_r_type(0x20, 2, 1, 0b000, 4, opcode::OP)); // SUB -> 1
+        CHECK_EQ(sys.cpu.regs.read(4), 1u);
+        step_op(encode_r_type(0x00, 2, 1, 0b100, 4, opcode::OP)); // XOR -> 0xFFFFFFFF
+        CHECK_EQ(sys.cpu.regs.read(4), 0xFFFFFFFFu);
+        step_op(encode_r_type(0x00, 2, 1, 0b110, 4, opcode::OP)); // OR  -> 0xFFFFFFFF
+        CHECK_EQ(sys.cpu.regs.read(4), 0xFFFFFFFFu);
+        step_op(encode_r_type(0x00, 2, 1, 0b111, 4, opcode::OP)); // AND -> 0
+        CHECK_EQ(sys.cpu.regs.read(4), 0u);
+        // SLT vs SLTU at signed/unsigned boundary
+        step_op(encode_r_type(0x00, 2, 1, 0b010, 4, opcode::OP)); // SLT(-2^31 < 2^31-1) -> 1
+        CHECK_EQ(sys.cpu.regs.read(4), 1u);
+        step_op(encode_r_type(0x00, 2, 1, 0b011, 4, opcode::OP)); // SLTU(0x80000000 < 0x7FFFFFFF) -> 0
+        CHECK_EQ(sys.cpu.regs.read(4), 0u);
+        // SLTI / SLTIU (SLTIU sign-extends imm12 = -1 -> 0xFFFFFFFF before unsigned compare)
+        step_op(encode_i_type(0xFFFu, 3, 0b010, 4, opcode::OP_IMM)); // SLTI(5 < -1) -> 0
+        CHECK_EQ(sys.cpu.regs.read(4), 0u);
+        step_op(encode_i_type(0xFFFu, 3, 0b011, 4, opcode::OP_IMM)); // SLTIU(5 < 0xFFFFFFFF) -> 1
+        CHECK_EQ(sys.cpu.regs.read(4), 1u);
+        // XORI / ORI / ANDI / ADDI with negative imm12
+        step_op(encode_i_type(0xFFFu, 3, 0b100, 4, opcode::OP_IMM)); // XORI 5, -1 -> ~5
+        CHECK_EQ(sys.cpu.regs.read(4), ~5u);
+        step_op(encode_i_type(0xFF0u, 3, 0b110, 4, opcode::OP_IMM)); // ORI 5, -16 -> 0xFFFFFFF5
+        CHECK_EQ(sys.cpu.regs.read(4), 0xFFFFFFF5u);
+        step_op(encode_i_type(0xFFEu, 3, 0b111, 4, opcode::OP_IMM)); // ANDI 5, -2 -> 4
+        CHECK_EQ(sys.cpu.regs.read(4), 4u);
+        step_op(encode_i_type(0xFFFu, 0, 0b000, 0, opcode::OP_IMM)); // ADDI x0, x0, -1 -> x0==0
+        CHECK_EQ(sys.cpu.regs.read(0), 0u);
+        PASS();
+    }
+    {
+        TEST("RV32I shifts: SLL/SRL/SRA/SLLI/SRLI/SRAI (shamt 0, 31, rs2>=32 mask)");
+        auto sys = make_sys();
+        sys.cpu.regs.write(1, 0x80000001u);
+        sys.cpu.regs.write(2, 32u);           // low 5 bits = 0
+        sys.cpu.regs.write(3, 35u);           // low 5 bits = 3
+        sys.cpu.regs.write(4, 31u);
+        auto step_op = [&](uint32_t op) {
+            sys.cpu.pc = 0;
+            CHECK(!sys.cpu.step(sys.memory, op).trap);
+        };
+        // rs2 = 32 -> shift by 0
+        step_op(encode_r_type(0x00, 2, 1, 0b001, 5, opcode::OP)); // SLL
+        CHECK_EQ(sys.cpu.regs.read(5), 0x80000001u);
+        step_op(encode_r_type(0x00, 2, 1, 0b101, 5, opcode::OP)); // SRL
+        CHECK_EQ(sys.cpu.regs.read(5), 0x80000001u);
+        step_op(encode_r_type(0x20, 2, 1, 0b101, 5, opcode::OP)); // SRA
+        CHECK_EQ(sys.cpu.regs.read(5), 0x80000001u);
+        // rs2 = 35 -> shift by 3
+        step_op(encode_r_type(0x00, 3, 1, 0b001, 5, opcode::OP)); // SLL by 3
+        CHECK_EQ(sys.cpu.regs.read(5), 0x00000008u);
+        step_op(encode_r_type(0x00, 3, 1, 0b101, 5, opcode::OP)); // SRL by 3
+        CHECK_EQ(sys.cpu.regs.read(5), 0x10000000u);
+        step_op(encode_r_type(0x20, 3, 1, 0b101, 5, opcode::OP)); // SRA by 3
+        CHECK_EQ(sys.cpu.regs.read(5), 0xF0000000u);
+        // Immediate shifts by 0 and 31
+        step_op(encode_i_type(31u, 1, 0b001, 5, opcode::OP_IMM));         // SLLI 31
+        CHECK_EQ(sys.cpu.regs.read(5), 0x80000000u);
+        step_op(encode_i_type(31u, 1, 0b101, 5, opcode::OP_IMM));         // SRLI 31
+        CHECK_EQ(sys.cpu.regs.read(5), 0x00000001u);
+        step_op(encode_i_type(0x400u | 31u, 1, 0b101, 5, opcode::OP_IMM));// SRAI 31
+        CHECK_EQ(sys.cpu.regs.read(5), 0xFFFFFFFFu);
+        PASS();
+    }
+    {
+        TEST("RV32I loads/stores: LB/LH/LW/LBU/LHU sign-ext and SB/SH/SW lanes");
+        auto sys = make_sys();
+        sys.cpu.regs.write(1, 0x100u);
+        sys.cpu.regs.write(2, 0xAABB8085u);
+        auto step_op = [&](uint32_t op) {
+            sys.cpu.pc = 0;
+            CHECK(!sys.cpu.step(sys.memory, op).trap);
+        };
+        step_op(encode_s_type(0, 2, 1, 0b010, opcode::STORE)); // SW
+        CHECK_EQ(sys.memory.read32(0x100), 0xAABB8085u);
+        step_op(encode_i_type(0, 1, 0b000, 3, opcode::LOAD));  // LB -> 0xFFFFFF85
+        CHECK_EQ(sys.cpu.regs.read(3), 0xFFFFFF85u);
+        step_op(encode_i_type(0, 1, 0b100, 3, opcode::LOAD));  // LBU -> 0x00000085
+        CHECK_EQ(sys.cpu.regs.read(3), 0x00000085u);
+        step_op(encode_i_type(0, 1, 0b001, 3, opcode::LOAD));  // LH -> 0xFFFF8085
+        CHECK_EQ(sys.cpu.regs.read(3), 0xFFFF8085u);
+        step_op(encode_i_type(0, 1, 0b101, 3, opcode::LOAD));  // LHU -> 0x00008085
+        CHECK_EQ(sys.cpu.regs.read(3), 0x00008085u);
+        step_op(encode_i_type(0, 1, 0b010, 3, opcode::LOAD));  // LW
+        CHECK_EQ(sys.cpu.regs.read(3), 0xAABB8085u);
+        // SB/SH overwrite only targeted lanes
+        sys.cpu.regs.write(4, 0x12345678u);
+        step_op(encode_s_type(1, 4, 1, 0b000, opcode::STORE)); // SB at +1 -> byte 0x78
+        CHECK_EQ(sys.memory.read32(0x100), 0xAABB7885u);
+        step_op(encode_s_type(2, 4, 1, 0b001, opcode::STORE)); // SH at +2 -> half 0x5678
+        CHECK_EQ(sys.memory.read32(0x100), 0x56787885u);
+        PASS();
+    }
+    {
+        TEST("RV32I branches (all 6) & not-taken misaligned branch does not trap");
+        CPUConfig cfg;
+        cfg.enable_c_extension = false; // IALIGN=32
+        auto sys = make_sys(4096, cfg);
+        sys.cpu.regs.write(1, 0x80000000u);   // signed min, large unsigned
+        sys.cpu.regs.write(2, 0x7FFFFFFFu);   // signed max, smaller unsigned
+        sys.cpu.regs.write(3, 0x80000000u);
+        auto chk_br = [&](uint32_t f3, uint32_t rs1, uint32_t rs2, int32_t off,
+                          bool expect_taken, bool expect_trap = false) {
+            sys.cpu.pc = 0x40;
+            auto r = sys.cpu.step(sys.memory,
+                                  encode_b_type(static_cast<uint32_t>(off), rs2, rs1, f3, opcode::BRANCH));
+            CHECK_EQ(r.trap, expect_trap);
+            if (!expect_trap) {
+                CHECK_EQ(r.branch_taken, expect_taken);
+                CHECK_EQ(sys.cpu.pc, expect_taken ? (0x40u + off) : 0x44u);
+            } else {
+                CHECK_EQ(r.trap_cause, exception::INSTR_ADDR_MISALIGNED);
+                CHECK_EQ(r.trap_value, 0x40u + off);
+            }
+        };
+        chk_br(0b000, 1, 3, 16, true);   // BEQ taken
+        chk_br(0b000, 1, 2, 16, false);  // BEQ not taken
+        chk_br(0b001, 1, 2, -8, true);   // BNE taken (backward)
+        chk_br(0b001, 1, 3, 16, false);  // BNE not taken
+        chk_br(0b100, 1, 2, 16, true);   // BLT signed (-2^31 < 2^31-1)
+        chk_br(0b100, 2, 1, 16, false);
+        chk_br(0b101, 2, 1, 16, true);   // BGE signed
+        chk_br(0b101, 1, 3, 16, true);   // BGE equal
+        chk_br(0b110, 2, 1, 16, true);   // BLTU unsigned (0x7FFFFFFF < 0x80000000)
+        chk_br(0b110, 1, 2, 16, false);
+        chk_br(0b111, 1, 2, 16, true);   // BGEU unsigned
+        chk_br(0b111, 1, 3, 16, true);   // BGEU equal
+        // Not-taken branch to 2-byte misaligned target (+6) MUST NOT trap!
+        chk_br(0b000, 1, 2, 6, false, false);
+        // Taken branch to 2-byte misaligned target (+6) MUST trap!
+        chk_br(0b000, 1, 3, 6, false, true);
+        PASS();
+    }
+    {
+        TEST("RV32I LUI/AUIPC/JAL/JALR (odd target bit-0 clear, self-link)");
+        auto sys = make_sys();
+        sys.cpu.pc = 0x100;
+        CHECK(!sys.cpu.step(sys.memory, encode_u_type(0xABCDE000u, 1, opcode::LUI)).trap);
+        CHECK_EQ(sys.cpu.regs.read(1), 0xABCDE000u);
+        CHECK(!sys.cpu.step(sys.memory, encode_u_type(0x00002000u, 2, opcode::AUIPC)).trap);
+        CHECK_EQ(sys.cpu.regs.read(2), 0x00002104u);
+        // JAL links pc+4 and jumps
+        CHECK(!sys.cpu.step(sys.memory, encode_j_type(0x20u, 1, opcode::JAL)).trap);
+        CHECK_EQ(sys.cpu.regs.read(1), 0x10Cu);
+        CHECK_EQ(sys.cpu.pc, 0x128u);
+        // JALR x1, 3(x1): self-link reads old x1 (0x10C), adds 3 -> 0x10F, clears bit 0 -> 0x10E
+        CHECK(!sys.cpu.step(sys.memory, encode_i_type(3u, 1, 0b000, 1, opcode::JALR)).trap);
+        CHECK_EQ(sys.cpu.regs.read(1), 0x12Cu);
+        CHECK_EQ(sys.cpu.pc, 0x10Eu);
+        PASS();
+    }
+}
+
+static void test_rv32m_semantics() {
+    printf("O2. RV32M multiply/divide semantics\n");
+
+    {
+        TEST("MUL / MULH / MULHSU / MULHU boundary and sign combinations");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto run_m = [&](uint32_t op, uint32_t a, uint32_t b) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.regs.write(1, a);
+            sys.cpu.regs.write(2, b);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            return sys.cpu.regs.read(3);
+        };
+        // MUL: lower 32 bits
+        CHECK_EQ(run_m(rv32m::encode::mul(3, 1, 2), 0x12345678u, 0x9ABCDEF0u),
+                 static_cast<uint32_t>(0x12345678ULL * 0x9ABCDEF0ULL));
+        CHECK_EQ(run_m(rv32m::encode::mul(3, 1, 2), 0x80000000u, 0xFFFFFFFFu), 0x80000000u);
+        // MULH: signed * signed -> upper 32 bits
+        CHECK_EQ(run_m(rv32m::encode::mulh(3, 1, 2), 0x80000000u, 0x80000000u), 0x40000000u);
+        CHECK_EQ(run_m(rv32m::encode::mulh(3, 1, 2), 0xFFFFFFFFu, 0xFFFFFFFFu), 0x00000000u); // (-1)*(-1)=1
+        CHECK_EQ(run_m(rv32m::encode::mulh(3, 1, 2), 0xFFFFFFFFu, 0x00000002u), 0xFFFFFFFFu); // (-1)*2=-2
+        CHECK_EQ(run_m(rv32m::encode::mulh(3, 1, 2), 0x7FFFFFFFu, 0x7FFFFFFFu), 0x3FFFFFFFu);
+        // MULHSU: signed * unsigned -> upper 32 bits
+        // (-1) * 0xFFFFFFFF = -4294967295 = 0xFFFFFFFF00000001 -> high = 0xFFFFFFFF
+        CHECK_EQ(run_m(rv32m::encode::mulhsu(3, 1, 2), 0xFFFFFFFFu, 0xFFFFFFFFu), 0xFFFFFFFFu);
+        // (-2^31) * 0xFFFFFFFF = -2^63 + 2^31 = 0x8000000080000000 -> high = 0x80000000
+        CHECK_EQ(run_m(rv32m::encode::mulhsu(3, 1, 2), 0x80000000u, 0xFFFFFFFFu), 0x80000000u);
+        // (+2) * 0x80000000 = 0x100000000 -> high = 1
+        CHECK_EQ(run_m(rv32m::encode::mulhsu(3, 1, 2), 2u, 0x80000000u), 1u);
+        // MULHU: unsigned * unsigned -> upper 32 bits
+        // 0xFFFFFFFF * 0xFFFFFFFF = 0xFFFFFFFE00000001 -> high = 0xFFFFFFFE
+        CHECK_EQ(run_m(rv32m::encode::mulhu(3, 1, 2), 0xFFFFFFFFu, 0xFFFFFFFFu), 0xFFFFFFFEu);
+        CHECK_EQ(run_m(rv32m::encode::mulhu(3, 1, 2), 0x80000000u, 0x80000000u), 0x40000000u);
+        CHECK(!any_trap);
+        PASS();
+    }
+    {
+        TEST("DIV / DIVU / REM / REMU: div-by-zero, INT32_MIN/-1 overflow, signs");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto run_m = [&](uint32_t op, uint32_t a, uint32_t b) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.regs.write(1, a);
+            sys.cpu.regs.write(2, b);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            return sys.cpu.regs.read(3);
+        };
+        // Division by zero
+        CHECK_EQ(run_m(rv32m::encode::div(3, 1, 2), 42u, 0u), 0xFFFFFFFFu);
+        CHECK_EQ(run_m(rv32m::encode::div(3, 1, 2), 0u, 0u), 0xFFFFFFFFu);
+        CHECK_EQ(run_m(rv32m::encode::divu(3, 1, 2), 42u, 0u), 0xFFFFFFFFu);
+        CHECK_EQ(run_m(rv32m::encode::rem(3, 1, 2), 0xFFFFFFF9u, 0u), 0xFFFFFFF9u);
+        CHECK_EQ(run_m(rv32m::encode::remu(3, 1, 2), 0x12345678u, 0u), 0x12345678u);
+        // Signed overflow: INT32_MIN / -1 = INT32_MIN, INT32_MIN % -1 = 0
+        CHECK_EQ(run_m(rv32m::encode::div(3, 1, 2), 0x80000000u, 0xFFFFFFFFu), 0x80000000u);
+        CHECK_EQ(run_m(rv32m::encode::rem(3, 1, 2), 0x80000000u, 0xFFFFFFFFu), 0u);
+        // All four sign combinations (truncation toward zero, rem matches dividend sign)
+        CHECK_EQ(run_m(rv32m::encode::div(3, 1, 2), 7u, 3u), 2u);
+        CHECK_EQ(run_m(rv32m::encode::rem(3, 1, 2), 7u, 3u), 1u);
+        CHECK_EQ(run_m(rv32m::encode::div(3, 1, 2), 7u, static_cast<uint32_t>(-3)), static_cast<uint32_t>(-2));
+        CHECK_EQ(run_m(rv32m::encode::rem(3, 1, 2), 7u, static_cast<uint32_t>(-3)), 1u);
+        CHECK_EQ(run_m(rv32m::encode::div(3, 1, 2), static_cast<uint32_t>(-7), 3u), static_cast<uint32_t>(-2));
+        CHECK_EQ(run_m(rv32m::encode::rem(3, 1, 2), static_cast<uint32_t>(-7), 3u), static_cast<uint32_t>(-1));
+        CHECK_EQ(run_m(rv32m::encode::div(3, 1, 2), static_cast<uint32_t>(-7), static_cast<uint32_t>(-3)), 2u);
+        CHECK_EQ(run_m(rv32m::encode::rem(3, 1, 2), static_cast<uint32_t>(-7), static_cast<uint32_t>(-3)), static_cast<uint32_t>(-1));
+        // Unsigned large values
+        CHECK_EQ(run_m(rv32m::encode::divu(3, 1, 2), 0xFFFFFFFFu, 2u), 0x7FFFFFFFu);
+        CHECK_EQ(run_m(rv32m::encode::remu(3, 1, 2), 0xFFFFFFFFu, 2u), 1u);
+        CHECK_EQ(run_m(rv32m::encode::divu(3, 1, 2), 0x80000000u, 0xFFFFFFFFu), 0u);
+        CHECK_EQ(run_m(rv32m::encode::remu(3, 1, 2), 0x80000000u, 0xFFFFFFFFu), 0x80000000u);
+        CHECK(!any_trap);
+        PASS();
+    }
+}
+
+static void test_rv32a_semantics() {
+    printf("O3. RV32A atomic completeness\n");
+
+    {
+        TEST("All 9 AMOs (swap/add/xor/and/or/min/max/minu/maxu) + rd==rs1/x0");
+        auto sys = make_sys();
+        auto test_amo = [&](uint32_t op, uint32_t init_mem, uint32_t rs2_val,
+                            uint32_t exp_rd, uint32_t exp_mem) {
+            sys.cpu.pc = 0;
+            sys.memory.write32(0x100, init_mem);
+            sys.cpu.regs.write(1, 0x100u);
+            sys.cpu.regs.write(2, rs2_val);
+            CHECK(!sys.cpu.step(sys.memory, op).trap);
+            CHECK_EQ(sys.cpu.regs.read(3), exp_rd);
+            CHECK_EQ(sys.memory.read32(0x100), exp_mem);
+        };
+        test_amo(rv32a::encode::amoswap_w(3, 2, 1), 0x11111111u, 0x22222222u, 0x11111111u, 0x22222222u);
+        test_amo(rv32a::encode::amoadd_w(3, 2, 1),  0xFFFFFFF0u, 0x00000020u, 0xFFFFFFF0u, 0x00000010u);
+        test_amo(rv32a::encode::amoxor_w(3, 2, 1),  0xF0F000FFu, 0x0FF00F0Fu, 0xF0F000FFu, 0xFF000FF0u);
+        test_amo(rv32a::encode::amoand_w(3, 2, 1),  0xF0F000FFu, 0x0FF00F0Fu, 0xF0F000FFu, 0x00F0000Fu);
+        test_amo(rv32a::encode::amoor_w(3, 2, 1),   0xF0F000FFu, 0x0FF00F0Fu, 0xF0F000FFu, 0xFFF00FFFu);
+        // Signed vs unsigned min/max extremes
+        test_amo(rv32a::encode::amomin_w(3, 2, 1),  0x80000000u, 0x7FFFFFFFu, 0x80000000u, 0x80000000u);
+        test_amo(rv32a::encode::amomax_w(3, 2, 1),  0x80000000u, 0x7FFFFFFFu, 0x80000000u, 0x7FFFFFFFu);
+        test_amo(rv32a::encode::amominu_w(3, 2, 1), 0x80000000u, 0x7FFFFFFFu, 0x80000000u, 0x7FFFFFFFu);
+        test_amo(rv32a::encode::amomaxu_w(3, 2, 1), 0x80000000u, 0x7FFFFFFFu, 0x80000000u, 0x80000000u);
+        // rd == rs1 and rd == x0
+        sys.memory.write32(0x100, 0x55u);
+        sys.cpu.regs.write(1, 0x100u);
+        sys.cpu.regs.write(2, 0xAAu);
+        sys.cpu.pc = 0;
+        CHECK(!sys.cpu.step(sys.memory, rv32a::encode::amoor_w(1, 2, 1)).trap);
+        CHECK_EQ(sys.cpu.regs.read(1), 0x55u);
+        CHECK_EQ(sys.memory.read32(0x100), 0xFFu);
+        sys.cpu.regs.write(1, 0x100u);
+        sys.cpu.pc = 0;
+        CHECK(!sys.cpu.step(sys.memory, rv32a::encode::amoswap_w(0, 2, 1)).trap);
+        CHECK_EQ(sys.cpu.regs.read(0), 0u);
+        CHECK_EQ(sys.memory.read32(0x100), 0xAAu);
+        PASS();
+    }
+    {
+        TEST("AMO write-fault on read-only memory traps with rd unmodified; SC mismatch clears");
+        ReadOnlyRegionBus bus(4096, 0x200, 0x300);
+        bus.SimpleMemory::write32(0x200, 0xCAFEBABEu);
+        CPU cpu;
+        cpu.regs.write(1, 0x200u);
+        cpu.regs.write(2, 1u);
+        cpu.regs.write(3, 0xDEAD0001u);
+        auto r = cpu.step(bus, rv32a::encode::amoadd_w(3, 2, 1));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::STORE_ACCESS_FAULT);
+        CHECK_EQ(r.trap_value, 0x200u);
+        CHECK_EQ(cpu.regs.read(3), 0xDEAD0001u);  // precise: rd untouched
+        CHECK_EQ(bus.read32(0x200), 0xCAFEBABEu);
+
+        // LR at 0x100, SC at 0x104 fails AND clears reservation -> SC at 0x100 also fails
+        cpu.reset();
+        bus.write32(0x100, 0x11u);
+        bus.write32(0x104, 0x22u);
+        cpu.regs.write(1, 0x100u);
+        cpu.regs.write(2, 0x104u);
+        cpu.regs.write(4, 0x99u);
+        CHECK(!cpu.step(bus, rv32a::encode::lr_w(3, 1)).trap);
+        CHECK_EQ(cpu.regs.read(3), 0x11u);
+        CHECK(!cpu.step(bus, rv32a::encode::sc_w(5, 4, 2)).trap);
+        CHECK_EQ(cpu.regs.read(5), 1u);   // mismatched address fails
+        CHECK_EQ(bus.read32(0x104), 0x22u);
+        CHECK(!cpu.step(bus, rv32a::encode::sc_w(6, 4, 1)).trap);
+        CHECK_EQ(cpu.regs.read(6), 1u);   // reservation was cleared by failed SC
+        CHECK_EQ(bus.read32(0x100), 0x11u);
+        PASS();
+    }
+}
+
+static void test_rv32c_semantics() {
+    printf("O4. RV32C execution semantics\n");
+
+    {
+        TEST("RV32C memory, immediate, shift, ALU, branch, jump & C.EBREAK");
+        auto sys = make_sys();
+        auto step_c = [&](uint16_t op, uint32_t pc = 0x100) {
+            sys.cpu.pc = pc;
+            return sys.cpu.step(sys.memory, op);
+        };
+        // C.ADDI4SPN x8, sp, 16  (nzuimm=16 -> bit11=1, rd'=0 -> x8)
+        sys.cpu.regs.write(2, 0x200u);
+        CHECK(!step_c(0x0800u).trap);
+        CHECK_EQ(sys.cpu.regs.read(8), 0x210u);
+        // C.LI x9, -5 (imm6 = -5 = 0b111011 -> bit12=1, rd=9, bits[6:2]=11011, f3=010, op=01)
+        CHECK(!step_c(static_cast<uint16_t>((0b010u << 13) | (1u << 12) | (9u << 7) | (0x1Bu << 2) | 0b01)).trap);
+        CHECK_EQ(sys.cpu.regs.read(9), static_cast<uint32_t>(-5));
+        // C.ADDI16SP sp, -512 (nzimm[9]=1 -> bit12=1, rd=2, f3=011, op=01 -> 0x7101)
+        CHECK(!step_c(0x7101u).trap);
+        CHECK_EQ(sys.cpu.regs.read(2), 0x200u - 512u);
+        // C.ADDI16SP sp, +496 (0x1F0 -> [9]=0,[8:7]=11,[6]=1,[5]=1,[4]=1 -> 0x617D)
+        CHECK(!step_c(0x617Du).trap);
+        CHECK_EQ(sys.cpu.regs.read(2), 0x200u - 16u);
+        // C.LUI x10, -1 (nzimm6 = 0x3F -> 0xFFFFF000)
+        CHECK(!step_c(static_cast<uint16_t>((0b011u << 13) | (1u << 12) | (10u << 7) | (0x1Fu << 2) | 0b01)).trap);
+        CHECK_EQ(sys.cpu.regs.read(10), 0xFFFFF000u);
+        // C.SWSP x10, 4(sp) and C.LWSP x11, 4(sp)
+        sys.cpu.regs.write(2, 0x300u);
+        CHECK(!step_c(static_cast<uint16_t>((0b110u << 13) | (1u << 9) | (10u << 2) | 0b10)).trap);
+        CHECK_EQ(sys.memory.read32(0x304), 0xFFFFF000u);
+        CHECK(!step_c(static_cast<uint16_t>((0b010u << 13) | (11u << 7) | (1u << 4) | 0b10)).trap);
+        CHECK_EQ(sys.cpu.regs.read(11), 0xFFFFF000u);
+        // C.SLLI x11, 4 -> 0xFFFF0000; C.SRLI x11, 4 -> 0x0FFFF000; C.SRAI x10, 4 -> 0xFFFFFF00
+        CHECK(!step_c(static_cast<uint16_t>((11u << 7) | (4u << 2) | 0b10)).trap);
+        CHECK_EQ(sys.cpu.regs.read(11), 0xFFFF0000u);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (0b00u << 10) | ((11u - 8) << 7) | (4u << 2) | 0b01)).trap);
+        CHECK_EQ(sys.cpu.regs.read(11), 0x0FFFF000u);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (0b01u << 10) | ((10u - 8) << 7) | (4u << 2) | 0b01)).trap);
+        CHECK_EQ(sys.cpu.regs.read(10), 0xFFFFFF00u);
+        // C.ANDI x10, -16 -> 0xFFFFFF00 & 0xFFFFFFF0 = 0xFFFFFF00; C.ANDI x10, 0x0F -> 0
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (1u << 12) | (0b10u << 10) | ((10u - 8) << 7) | (0x10u << 2) | 0b01)).trap);
+        CHECK_EQ(sys.cpu.regs.read(10), 0xFFFFFF00u);
+        // C.SUB / C.XOR / C.OR / C.AND on x8, x9
+        sys.cpu.regs.write(8, 0x0Fu);
+        sys.cpu.regs.write(9, 0x03u);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (0b11u << 10) | (0u << 7) | (0b00u << 5) | (1u << 2) | 0b01)).trap); // C.SUB
+        CHECK_EQ(sys.cpu.regs.read(8), 0x0Cu);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (0b11u << 10) | (0u << 7) | (0b01u << 5) | (1u << 2) | 0b01)).trap); // C.XOR
+        CHECK_EQ(sys.cpu.regs.read(8), 0x0Fu);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (0b11u << 10) | (0u << 7) | (0b11u << 5) | (1u << 2) | 0b01)).trap); // C.AND
+        CHECK_EQ(sys.cpu.regs.read(8), 0x03u);
+        sys.cpu.regs.write(9, 0x30u);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (0b11u << 10) | (0u << 7) | (0b10u << 5) | (1u << 2) | 0b01)).trap); // C.OR
+        CHECK_EQ(sys.cpu.regs.read(8), 0x33u);
+        // C.MV x12, x8 and C.ADD x12, x9
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (0u << 12) | (12u << 7) | (8u << 2) | 0b10)).trap);
+        CHECK_EQ(sys.cpu.regs.read(12), 0x33u);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (1u << 12) | (12u << 7) | (9u << 2) | 0b10)).trap);
+        CHECK_EQ(sys.cpu.regs.read(12), 0x63u);
+        // C.J +8 and C.JAL -4 (links ra = pc + 2)
+        // C.J +8: imm[3:1]=100 -> bits[5:3]=100 -> 0xA021
+        CHECK(!step_c(0xA021u, 0x100).trap);
+        CHECK_EQ(sys.cpu.pc, 0x108u);
+        // C.JAL -2 (all imm bits 1 -> 0x3FFD)
+        CHECK(!step_c(0x3FFDu, 0x100).trap);
+        CHECK_EQ(sys.cpu.regs.read(1), 0x102u);
+        CHECK_EQ(sys.cpu.pc, 0xFEu);
+        // C.JR x12 with odd address clears bit 0
+        sys.cpu.regs.write(12, 0x205u);
+        CHECK(!step_c(static_cast<uint16_t>((0b100u << 13) | (12u << 7) | 0b10), 0x100).trap);
+        CHECK_EQ(sys.cpu.pc, 0x204u);
+        // C.BEQZ / C.BNEZ taken and not-taken (+8 -> bit10=1 -> 0xC401 / 0xE401 for x8)
+        sys.cpu.regs.write(8, 0u);
+        CHECK(!step_c(0xC401u, 0x100).trap); // C.BEQZ x8, +8 -> taken
+        CHECK_EQ(sys.cpu.pc, 0x108u);
+        CHECK(!step_c(0xE401u, 0x100).trap); // C.BNEZ x8, +8 -> not taken
+        CHECK_EQ(sys.cpu.pc, 0x102u);
+        sys.cpu.regs.write(8, 1u);
+        CHECK(!step_c(0xE401u, 0x100).trap); // C.BNEZ x8, +8 -> taken
+        CHECK_EQ(sys.cpu.pc, 0x108u);
+        // C.EBREAK traps with cause 3 and mtval = pc
+        auto r = step_c(0x9002u, 0x120);
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::BREAKPOINT);
+        CHECK_EQ(r.trap_value, 0x120u);
+        PASS();
+    }
+}
+
+static void test_bitmanip_semantics() {
+    printf("O5. Zbb & Zbs complete instruction semantics\n");
+
+    {
+        TEST("Zbb: all 18 instructions (logic-neg, count, minmax, ext, rot, byte)");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto run_op = [&](uint32_t op, uint32_t a, uint32_t b = 0) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.regs.write(1, a);
+            sys.cpu.regs.write(2, b);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            return sys.cpu.regs.read(3);
+        };
+        // ANDN, ORN, XNOR
+        CHECK_EQ(run_op(zbb::encode::andn(3, 1, 2), 0xF0F000FFu, 0x0FF00F0Fu), 0xF00000F0u);
+        CHECK_EQ(run_op(zbb::encode::orn(3, 1, 2),  0xF0F000FFu, 0x0FF00F0Fu), 0xF0FFF0FFu);
+        CHECK_EQ(run_op(zbb::encode::xnor(3, 1, 2), 0xF0F000FFu, 0x0FF00F0Fu), 0x00FFF00Fu);
+        // CLZ, CTZ, CPOP
+        CHECK_EQ(run_op(zbb::encode::clz(3, 1), 0u), 32u);
+        CHECK_EQ(run_op(zbb::encode::clz(3, 1), 1u), 31u);
+        CHECK_EQ(run_op(zbb::encode::clz(3, 1), 0x80000000u), 0u);
+        CHECK_EQ(run_op(zbb::encode::ctz(3, 1), 0u), 32u);
+        CHECK_EQ(run_op(zbb::encode::ctz(3, 1), 1u), 0u);
+        CHECK_EQ(run_op(zbb::encode::ctz(3, 1), 0x80000000u), 31u);
+        CHECK_EQ(run_op(zbb::encode::cpop(3, 1), 0u), 0u);
+        CHECK_EQ(run_op(zbb::encode::cpop(3, 1), 0xFFFFFFFFu), 32u);
+        CHECK_EQ(run_op(zbb::encode::cpop(3, 1), 0xA5A55A5Au), 16u);
+        // MIN, MAX, MINU, MAXU
+        CHECK_EQ(run_op(zbb::encode::min(3, 1, 2),  0x80000000u, 0x7FFFFFFFu), 0x80000000u);
+        CHECK_EQ(run_op(zbb::encode::max(3, 1, 2),  0x80000000u, 0x7FFFFFFFu), 0x7FFFFFFFu);
+        CHECK_EQ(run_op(zbb::encode::minu(3, 1, 2), 0x80000000u, 0x7FFFFFFFu), 0x7FFFFFFFu);
+        CHECK_EQ(run_op(zbb::encode::maxu(3, 1, 2), 0x80000000u, 0x7FFFFFFFu), 0x80000000u);
+        // SEXT.B, SEXT.H, ZEXT.H
+        CHECK_EQ(run_op(zbb::encode::sext_b(3, 1), 0x12345680u), 0xFFFFFF80u);
+        CHECK_EQ(run_op(zbb::encode::sext_b(3, 1), 0x1234567Fu), 0x0000007Fu);
+        CHECK_EQ(run_op(zbb::encode::sext_h(3, 1), 0x12348001u), 0xFFFF8001u);
+        CHECK_EQ(run_op(zbb::encode::sext_h(3, 1), 0x12347FFFu), 0x00007FFFu);
+        CHECK_EQ(run_op(zbb::encode::zext_h(3, 1), 0xDEAD8001u), 0x00008001u);
+        // ROL, ROR, RORI (including rs2 >= 32 masking)
+        CHECK_EQ(run_op(zbb::encode::rol(3, 1, 2), 0x12345678u, 36u), 0x23456781u); // shamt 4
+        CHECK_EQ(run_op(zbb::encode::ror(3, 1, 2), 0x12345678u, 36u), 0x81234567u); // shamt 4
+        CHECK_EQ(run_op(zbb::encode::rori(3, 1, 8), 0x12345678u), 0x78123456u);
+        // ORC.B, REV8
+        CHECK_EQ(run_op(zbb::encode::orc_b(3, 1), 0x00010080u), 0x00FF00FFu);
+        CHECK_EQ(run_op(zbb::encode::orc_b(3, 1), 0x00000000u), 0x00000000u);
+        CHECK_EQ(run_op(zbb::encode::rev8(3, 1),  0x12345678u), 0x78563412u);
+        CHECK(!any_trap);
+        PASS();
+    }
+    {
+        TEST("Zbs: all 8 instructions (BSET/BCLR/BINV/BEXT + I forms + rs2 mask)");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto run_op = [&](uint32_t op, uint32_t a, uint32_t b = 0) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.regs.write(1, a);
+            sys.cpu.regs.write(2, b);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            return sys.cpu.regs.read(3);
+        };
+        CHECK_EQ(run_op(zbs::encode::bset(3, 1, 2),  0u, 63u), 0x80000000u);  // 63 & 31 = 31
+        CHECK_EQ(run_op(zbs::encode::bseti(3, 1, 0), 0u), 1u);
+        CHECK_EQ(run_op(zbs::encode::bclr(3, 1, 2),  0xFFFFFFFFu, 32u), 0xFFFFFFFEu); // 32 & 31 = 0
+        CHECK_EQ(run_op(zbs::encode::bclri(3, 1, 31),0xFFFFFFFFu), 0x7FFFFFFFu);
+        CHECK_EQ(run_op(zbs::encode::binv(3, 1, 2),  0x00000000u, 37u), 0x00000020u); // bit 5
+        CHECK_EQ(run_op(zbs::encode::binvi(3, 1, 5), 0x00000020u), 0x00000000u);
+        CHECK_EQ(run_op(zbs::encode::bext(3, 1, 2),  0x80000000u, 63u), 1u);
+        CHECK_EQ(run_op(zbs::encode::bexti(3, 1, 30),0x80000000u), 0u);
+        CHECK(!any_trap);
+        PASS();
+    }
+}
+
+static void test_softfloat_matrix() {
+    printf("O6. SoftFloat IEEE 754-2008 corner-case matrix\n");
+
+    {
+        TEST("Overflow saturation vs +/-inf across all 5 rounding modes");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto run_fadd = [&](uint32_t a, uint32_t b, uint8_t rm, uint32_t& flags) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+            sys.cpu.fregs.write_bits(1, a);
+            sys.cpu.fregs.write_bits(2, b);
+            any_trap |= sys.cpu.step(sys.memory, rv32f::encode::fadd_s(3, 1, 2, rm)).trap;
+            flags = sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS);
+            return sys.cpu.fregs.read_bits(3);
+        };
+        uint32_t fl;
+        const uint32_t MAX_POS = 0x7F7FFFFFu, MAX_NEG = 0xFF7FFFFFu;
+        // Positive overflow: RNE/RUP/RMM -> +inf; RTZ/RDN -> +MAX_FINITE; all raise OF|NX (0x05)
+        CHECK_EQ(run_fadd(MAX_POS, MAX_POS, 0, fl), 0x7F800000u); CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_POS, MAX_POS, 1, fl), MAX_POS);     CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_POS, MAX_POS, 2, fl), MAX_POS);     CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_POS, MAX_POS, 3, fl), 0x7F800000u); CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_POS, MAX_POS, 4, fl), 0x7F800000u); CHECK_EQ(fl, 0x05u);
+        // Negative overflow: RNE/RDN/RMM -> -inf; RTZ/RUP -> -MAX_FINITE; all raise OF|NX (0x05)
+        CHECK_EQ(run_fadd(MAX_NEG, MAX_NEG, 0, fl), 0xFF800000u); CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_NEG, MAX_NEG, 1, fl), MAX_NEG);     CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_NEG, MAX_NEG, 2, fl), 0xFF800000u); CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_NEG, MAX_NEG, 3, fl), MAX_NEG);     CHECK_EQ(fl, 0x05u);
+        CHECK_EQ(run_fadd(MAX_NEG, MAX_NEG, 4, fl), 0xFF800000u); CHECK_EQ(fl, 0x05u);
+        CHECK(!any_trap);
+        PASS();
+    }
+    {
+        TEST("Subnormal arithmetic, underflow to +/-0, signed-zero addition");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto exec_op = [&](uint32_t op, uint32_t a, uint32_t b, uint32_t& fl) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+            sys.cpu.fregs.write_bits(1, a);
+            sys.cpu.fregs.write_bits(2, b);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            fl = sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS);
+            return sys.cpu.fregs.read_bits(3);
+        };
+        uint32_t fl;
+        // Exact subnormal sum: 0x00000001 + 0x00000002 = 0x00000003, no flags (UF=0, NX=0)
+        CHECK_EQ(exec_op(rv32f::encode::fadd_s(3, 1, 2, 0), 0x00000001u, 0x00000002u, fl), 0x00000003u);
+        CHECK_EQ(fl, 0u);
+        // Subnormal + subnormal promoting to min normal (exact)
+        CHECK_EQ(exec_op(rv32f::encode::fadd_s(3, 1, 2, 0), 0x007FFFFFu, 0x00000001u, fl), 0x00800000u);
+        CHECK_EQ(fl, 0u);
+        // Underflow to +0.0 (RNE) vs min subnormal (RUP)
+        CHECK_EQ(exec_op(rv32f::encode::fmul_s(3, 1, 2, 0), 0x00000001u, 0x3F000000u, fl), 0x00000000u);
+        CHECK_EQ(fl, 0x03u); // UF | NX
+        CHECK_EQ(exec_op(rv32f::encode::fmul_s(3, 1, 2, 3), 0x00000001u, 0x3F000000u, fl), 0x00000001u);
+        CHECK_EQ(fl, 0x03u); // UF | NX
+        // Signed zero addition: (-0)+(-0) = -0 in all modes; (-0)+(+0) = +0 except RDN -> -0
+        CHECK_EQ(exec_op(rv32f::encode::fadd_s(3, 1, 2, 0), 0x80000000u, 0x80000000u, fl), 0x80000000u);
+        CHECK_EQ(exec_op(rv32f::encode::fadd_s(3, 1, 2, 0), 0x80000000u, 0x00000000u, fl), 0x00000000u);
+        CHECK_EQ(exec_op(rv32f::encode::fadd_s(3, 1, 2, 2), 0x80000000u, 0x00000000u, fl), 0x80000000u);
+        CHECK(!any_trap);
+        PASS();
+    }
+    {
+        TEST("FDIV.S & FSQRT.S special values (DZ, NV, -0.0, subnormal)");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto exec2 = [&](uint32_t op, uint32_t a, uint32_t b, uint32_t& fl) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+            sys.cpu.fregs.write_bits(1, a);
+            sys.cpu.fregs.write_bits(2, b);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            fl = sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS);
+            return sys.cpu.fregs.read_bits(3);
+        };
+        uint32_t fl;
+        // +1.0 / +0.0 -> +inf, DZ; -1.0 / +0.0 -> -inf, DZ
+        CHECK_EQ(exec2(rv32f::encode::fdiv_s(3, 1, 2, 0), 0x3F800000u, 0x00000000u, fl), 0x7F800000u);
+        CHECK_EQ(fl, 0x08u); // DZ
+        CHECK_EQ(exec2(rv32f::encode::fdiv_s(3, 1, 2, 0), 0xBF800000u, 0x00000000u, fl), 0xFF800000u);
+        CHECK_EQ(fl, 0x08u); // DZ
+        // 0/0 -> qNaN, NV; inf/inf -> qNaN, NV
+        CHECK_EQ(exec2(rv32f::encode::fdiv_s(3, 1, 2, 0), 0x00000000u, 0x00000000u, fl), 0x7FC00000u);
+        CHECK_EQ(fl, 0x10u); // NV
+        CHECK_EQ(exec2(rv32f::encode::fdiv_s(3, 1, 2, 0), 0x7F800000u, 0xFF800000u, fl), 0x7FC00000u);
+        CHECK_EQ(fl, 0x10u); // NV
+        // FSQRT(-0.0) = -0.0 (no flags); FSQRT(-1.0) = qNaN + NV; FSQRT(subnormal 2^-148 = 2) = 2^-74
+        CHECK_EQ(exec2(rv32f::encode::fsqrt_s(3, 1, 0), 0x80000000u, 0, fl), 0x80000000u);
+        CHECK_EQ(fl, 0u);
+        CHECK_EQ(exec2(rv32f::encode::fsqrt_s(3, 1, 0), 0xBF800000u, 0, fl), 0x7FC00000u);
+        CHECK_EQ(fl, 0x10u); // NV
+        // 0x00000002 = 2 * 2^-149 = 2^-148 -> sqrt = 2^-74 = exp(127-74=53) = 0x1A800000 (exact)
+        CHECK_EQ(exec2(rv32f::encode::fsqrt_s(3, 1, 0), 0x00000002u, 0, fl), 0x1A800000u);
+        CHECK_EQ(fl, 0u);
+        CHECK(!any_trap);
+        PASS();
+    }
+    {
+        TEST("FEQ/FLT/FLE, FSGNJ*, FMV.*, and FCLASS.S all 10 classes");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto cmp = [&](uint32_t op, uint32_t a, uint32_t b, uint32_t& fl) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+            sys.cpu.fregs.write_bits(1, a);
+            sys.cpu.fregs.write_bits(2, b);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            fl = sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS);
+            return sys.cpu.regs.read(3);
+        };
+        uint32_t fl;
+        const uint32_t QNAN_BITS = 0x7FC12345u, SNAN_BITS = 0x7F812345u;
+        // -0.0 vs +0.0
+        CHECK_EQ(cmp(rv32f::encode::feq_s(3, 1, 2), 0x80000000u, 0x00000000u, fl), 1u); CHECK_EQ(fl, 0u);
+        CHECK_EQ(cmp(rv32f::encode::flt_s(3, 1, 2), 0x80000000u, 0x00000000u, fl), 0u); CHECK_EQ(fl, 0u);
+        CHECK_EQ(cmp(rv32f::encode::fle_s(3, 1, 2), 0x80000000u, 0x00000000u, fl), 1u); CHECK_EQ(fl, 0u);
+        // qNaN: FEQ silent (0, no NV); FLT/FLE raise NV (0, NV=1)
+        CHECK_EQ(cmp(rv32f::encode::feq_s(3, 1, 2), QNAN_BITS, 0x3F800000u, fl), 0u); CHECK_EQ(fl, 0u);
+        CHECK_EQ(cmp(rv32f::encode::flt_s(3, 1, 2), QNAN_BITS, 0x3F800000u, fl), 0u); CHECK_EQ(fl, 0x10u);
+        CHECK_EQ(cmp(rv32f::encode::fle_s(3, 1, 2), QNAN_BITS, 0x3F800000u, fl), 0u); CHECK_EQ(fl, 0x10u);
+        // sNaN: all 3 raise NV
+        CHECK_EQ(cmp(rv32f::encode::feq_s(3, 1, 2), SNAN_BITS, 0x3F800000u, fl), 0u); CHECK_EQ(fl, 0x10u);
+        CHECK_EQ(cmp(rv32f::encode::flt_s(3, 1, 2), SNAN_BITS, 0x3F800000u, fl), 0u); CHECK_EQ(fl, 0x10u);
+        CHECK_EQ(cmp(rv32f::encode::fle_s(3, 1, 2), SNAN_BITS, 0x3F800000u, fl), 0u); CHECK_EQ(fl, 0x10u);
+
+        // FSGNJ* & FMV.* preserve sNaN payload untouched without raising NV
+        sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+        sys.cpu.fregs.write_bits(1, SNAN_BITS);
+        sys.cpu.fregs.write_bits(2, 0x80000000u);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fsgnj_s(3, 1, 2)).trap);
+        CHECK_EQ(sys.cpu.fregs.read_bits(3), SNAN_BITS | 0x80000000u);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fsgnjn_s(4, 1, 2)).trap);
+        CHECK_EQ(sys.cpu.fregs.read_bits(4), SNAN_BITS);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fsgnjx_s(5, 3, 2)).trap);
+        CHECK_EQ(sys.cpu.fregs.read_bits(5), SNAN_BITS);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fmv_x_w(6, 1)).trap);
+        CHECK_EQ(sys.cpu.regs.read(6), SNAN_BITS);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fmv_w_x(7, 6)).trap);
+        CHECK_EQ(sys.cpu.fregs.read_bits(7), SNAN_BITS);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS), 0u);
+
+        // FCLASS.S all 10 classes
+        const uint32_t class_samples[10] = {
+            0xFF800000u, // bit 0: -inf
+            0xBF800000u, // bit 1: -normal
+            0x80000001u, // bit 2: -subnorm
+            0x80000000u, // bit 3: -0
+            0x00000000u, // bit 4: +0
+            0x00000001u, // bit 5: +subnorm
+            0x3F800000u, // bit 6: +normal
+            0x7F800000u, // bit 7: +inf
+            SNAN_BITS,   // bit 8: sNaN
+            QNAN_BITS,   // bit 9: qNaN
+        };
+        for (int i = 0; i < 10; i++) {
+            sys.cpu.fregs.write_bits(1, class_samples[i]);
+            sys.cpu.pc = 0;
+            CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fclass_s(8, 1)).trap);
+            CHECK_EQ(sys.cpu.regs.read(8), 1u << i);
+        }
+        CHECK(!any_trap);
+        PASS();
+    }
+    {
+        TEST("FCVT.W.S/WU.S/S.W/S.WU boundary matrix across all 5 rounding modes");
+        auto sys = make_sys();
+        bool any_trap = false;
+        auto cvt_i = [&](bool is_signed, uint32_t fbits, uint8_t rm, uint32_t& fl) -> uint32_t {
+            sys.cpu.pc = 0;
+            sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+            sys.cpu.fregs.write_bits(1, fbits);
+            uint32_t op = is_signed ? rv32f::encode::fcvt_w_s(2, 1, rm)
+                                    : rv32f::encode::fcvt_wu_s(2, 1, rm);
+            any_trap |= sys.cpu.step(sys.memory, op).trap;
+            fl = sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS);
+            return sys.cpu.regs.read(2);
+        };
+        uint32_t fl;
+        // +1.5 (0x3FC00000): RNE->2, RTZ->1, RDN->1, RUP->2, RMM->2 (all NX)
+        CHECK_EQ(cvt_i(true, 0x3FC00000u, 0, fl), 2u); CHECK_EQ(fl, 1u);
+        CHECK_EQ(cvt_i(true, 0x3FC00000u, 1, fl), 1u); CHECK_EQ(fl, 1u);
+        CHECK_EQ(cvt_i(true, 0x3FC00000u, 2, fl), 1u); CHECK_EQ(fl, 1u);
+        CHECK_EQ(cvt_i(true, 0x3FC00000u, 3, fl), 2u); CHECK_EQ(fl, 1u);
+        CHECK_EQ(cvt_i(true, 0x3FC00000u, 4, fl), 2u); CHECK_EQ(fl, 1u);
+        // -0.5 (0xBF000000) unsigned: RNE/RTZ/RUP -> 0 + NX; RDN/RMM -> 0 + NV
+        CHECK_EQ(cvt_i(false, 0xBF000000u, 0, fl), 0u); CHECK_EQ(fl, 0x01u);
+        CHECK_EQ(cvt_i(false, 0xBF000000u, 1, fl), 0u); CHECK_EQ(fl, 0x01u);
+        CHECK_EQ(cvt_i(false, 0xBF000000u, 2, fl), 0u); CHECK_EQ(fl, 0x10u);
+        CHECK_EQ(cvt_i(false, 0xBF000000u, 3, fl), 0u); CHECK_EQ(fl, 0x01u);
+        CHECK_EQ(cvt_i(false, 0xBF000000u, 4, fl), 0u); CHECK_EQ(fl, 0x10u);
+        // -inf / +inf saturation
+        CHECK_EQ(cvt_i(true,  0xFF800000u, 0, fl), 0x80000000u); CHECK_EQ(fl, 0x10u);
+        CHECK_EQ(cvt_i(true,  0x7F800000u, 0, fl), 0x7FFFFFFFu); CHECK_EQ(fl, 0x10u);
+        CHECK_EQ(cvt_i(false, 0xFF800000u, 0, fl), 0x00000000u); CHECK_EQ(fl, 0x10u);
+        CHECK_EQ(cvt_i(false, 0x7F800000u, 0, fl), 0xFFFFFFFFu); CHECK_EQ(fl, 0x10u);
+        // Largest exact float < 2^31 (0x4EFFFFFF = 2^31-128) and < 2^32 (0x4F7FFFFF = 2^32-256)
+        CHECK_EQ(cvt_i(true,  0x4EFFFFFFu, 0, fl), 0x7FFFFF80u); CHECK_EQ(fl, 0u);
+        CHECK_EQ(cvt_i(false, 0x4F7FFFFFu, 0, fl), 0xFFFFFF00u); CHECK_EQ(fl, 0u);
+        CHECK_EQ(cvt_i(false, 0x4F800000u, 0, fl), 0xFFFFFFFFu); CHECK_EQ(fl, 0x10u);
+        // FCVT.S.W(INT32_MIN) exact = 0xCF000000; FCVT.S.WU(UINT32_MAX, RTZ vs RNE)
+        sys.cpu.regs.write(1, 0x80000000u);
+        sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fcvt_s_w(2, 1, 0)).trap);
+        CHECK_EQ(sys.cpu.fregs.read_bits(2), 0xCF000000u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS), 0u);
+        sys.cpu.regs.write(1, 0xFFFFFFFFu);
+        sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fcvt_s_wu(2, 1, 0)).trap); // RNE -> 2^32
+        CHECK_EQ(sys.cpu.fregs.read_bits(2), 0x4F800000u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS), 1u);
+        sys.cpu.csrs.write(zicsr::csr_addr::FFLAGS, 0);
+        sys.cpu.pc = 0; CHECK(!sys.cpu.step(sys.memory, rv32f::encode::fcvt_s_wu(2, 1, 1)).trap); // RTZ -> 2^32-256
+        CHECK_EQ(sys.cpu.fregs.read_bits(2), 0x4F7FFFFFu);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::FFLAGS), 1u);
+        CHECK(!any_trap);
+        PASS();
+    }
+}
+
+static void test_priv_csr_zc_edge_cases() {
+    printf("O7. Privilege, CSR & Zc edge cases\n");
+
+    {
+        TEST("64-bit counter rollover (mcycle/minstret -> mcycleh/minstreth + shadows)");
+        auto sys = make_sys();
+        sys.cpu.csrs.set(zicsr::csr_addr::MCYCLE, 0xFFFFFFFFu);
+        sys.cpu.csrs.set(zicsr::csr_addr::MCYCLEH, 0u);
+        sys.cpu.csrs.set(zicsr::csr_addr::MINSTRET, 0xFFFFFFFFu);
+        sys.cpu.csrs.set(zicsr::csr_addr::MINSTRETH, 0u);
+        sys.memory.write32(0, 0x00000013u); // nop
+        CHECK(!sys.step().trap);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MCYCLE), 0u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MCYCLEH), 1u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::CYCLE), 0u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::CYCLEH), 1u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MINSTRET), 0u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MINSTRETH), 1u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::INSTRET), 0u);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::INSTRETH), 1u);
+        PASS();
+    }
+    {
+        TEST("CSRRW rd==rs1 atomic swap, CSRRS/CSRRC bits, and privilege violations");
+        CPUConfig su; su.enable_s_mode = true; su.enable_u_mode = true;
+        auto sys = make_sys(4096, su);
+        sys.cpu.csrs.write(zicsr::csr_addr::MSCRATCH, 0xAAAAAAAAu);
+        sys.cpu.regs.write(5, 0x55555555u);
+        // Atomic swap with rd == rs1 == x5
+        CHECK(!sys.cpu.step(sys.memory, zicsr::encode::csrrw(5, zicsr::csr_addr::MSCRATCH, 5)).trap);
+        CHECK_EQ(sys.cpu.regs.read(5), 0xAAAAAAAAu);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MSCRATCH), 0x55555555u);
+        // CSRRS / CSRRC / CSRRSI / CSRRCI
+        sys.cpu.regs.write(6, 0x0000000Fu);
+        CHECK(!sys.cpu.step(sys.memory, zicsr::encode::csrrs(7, zicsr::csr_addr::MSCRATCH, 6)).trap);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MSCRATCH), 0x5555555Fu);
+        CHECK(!sys.cpu.step(sys.memory, zicsr::encode::csrrc(7, zicsr::csr_addr::MSCRATCH, 6)).trap);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MSCRATCH), 0x55555550u);
+        CHECK(!sys.cpu.step(sys.memory, zicsr::encode::csrrsi(7, zicsr::csr_addr::MSCRATCH, 0x15)).trap);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MSCRATCH), 0x55555555u);
+        CHECK(!sys.cpu.step(sys.memory, zicsr::encode::csrrci(7, zicsr::csr_addr::MSCRATCH, 0x05)).trap);
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MSCRATCH), 0x55555550u);
+
+        // Privilege violations: S accessing M CSR traps; U accessing S/M CSR traps
+        enter_mode(sys, PrivilegeLevel::SUPERVISOR, 0x100u);
+        auto r = sys.cpu.step(sys.memory, zicsr::encode::csrr(1, zicsr::csr_addr::MSCRATCH));
+        CHECK(r.trap); CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        enter_mode(sys, PrivilegeLevel::USER, 0x100u);
+        r = sys.cpu.step(sys.memory, zicsr::encode::csrr(1, zicsr::csr_addr::SSCRATCH));
+        CHECK(r.trap); CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        enter_mode(sys, PrivilegeLevel::USER, 0x100u);
+        r = sys.cpu.step(sys.memory, zicsr::encode::csrr(1, zicsr::csr_addr::MSCRATCH));
+        CHECK(r.trap); CHECK_EQ(r.trap_cause, exception::ILLEGAL_INSTRUCTION);
+        PASS();
+    }
+    {
+        TEST("mstatus.MPRV preserved on MRET->M, cleared on MRET->S/U and SRET");
+        CPUConfig su; su.enable_s_mode = true; su.enable_u_mode = true;
+        auto sys = make_sys(4096, su);
+        // MRET with MPP = M preserves MPRV
+        sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS,
+                           zicsr::CSRFile::MSTATUS_MPRV | (3u << 11));
+        sys.cpu.csrs.write(zicsr::csr_addr::MEPC, 0x100u);
+        CHECK(!sys.cpu.step(sys.memory, 0x30200073u).trap); // mret
+        CHECK(sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS) & zicsr::CSRFile::MSTATUS_MPRV);
+        // MRET with MPP = S clears MPRV
+        sys.cpu.csrs.write(zicsr::csr_addr::MSTATUS,
+                           zicsr::CSRFile::MSTATUS_MPRV | (1u << 11));
+        CHECK(!sys.cpu.step(sys.memory, 0x30200073u).trap); // mret -> S
+        CHECK_EQ(sys.cpu.csrs.read(zicsr::csr_addr::MSTATUS) & zicsr::CSRFile::MSTATUS_MPRV, 0u);
+        // SRET from S clears MPRV
+        sys.cpu.csrs.set_privilege(PrivilegeLevel::SUPERVISOR);
+        uint32_t ms = sys.cpu.csrs.get(zicsr::csr_addr::MSTATUS);
+        sys.cpu.csrs.set(zicsr::csr_addr::MSTATUS, ms | zicsr::CSRFile::MSTATUS_MPRV);
+        sys.cpu.csrs.write(zicsr::csr_addr::SEPC, 0x200u);
+        CHECK(!sys.cpu.step(sys.memory, 0x10200073u).trap); // sret -> U
+        CHECK_EQ(sys.cpu.csrs.get(zicsr::csr_addr::MSTATUS) & zicsr::CSRFile::MSTATUS_MPRV, 0u);
+        PASS();
+    }
+    {
+        TEST("Nested traps: U ECALL -> S handler -> M timer IRQ -> MRET -> SRET -> U");
+        CPUConfig su; su.enable_s_mode = true; su.enable_u_mode = true;
+        auto sys = make_sys(4096, su);
+        sys.cpu.csrs.write(zicsr::csr_addr::MTVEC, 0x300u);
+        sys.cpu.csrs.write(zicsr::csr_addr::STVEC, 0x200u);
+        sys.cpu.csrs.write(zicsr::csr_addr::MEDELEG, 1u << exception::ECALL_FROM_U);
+        sys.cpu.csrs.write(zicsr::csr_addr::MIE, zicsr::CSRFile::MI_MTI);
+        // U code at 0x100: ecall; addi x1, x0, 77
+        sys.memory.write32(0x100, 0x00000073u);
+        sys.memory.write32(0x104, 0x04D00093u);
+        // S handler at 0x200: sepc += 4; sret
+        sys.memory.write32(0x200, zicsr::encode::csrr(5, zicsr::csr_addr::SEPC));
+        sys.memory.write32(0x204, 0x00428293u);
+        sys.memory.write32(0x208, zicsr::encode::csrw(zicsr::csr_addr::SEPC, 5));
+        sys.memory.write32(0x20C, 0x10200073u); // sret
+        // M handler at 0x300: addi x2, x0, 99; mret
+        sys.memory.write32(0x300, 0x06300113u);
+        sys.memory.write32(0x304, 0x30200073u); // mret
+
+        enter_mode(sys, PrivilegeLevel::USER, 0x100u);
+        auto r = sys.step(); // U ECALL -> S handler at 0x200
+        CHECK(r.trap);
+        CHECK_EQ(sys.cpu.csrs.get_privilege(), PrivilegeLevel::SUPERVISOR);
+        CHECK_EQ(sys.cpu.pc, 0x200u);
+
+        // Preempt S handler with M-mode timer interrupt
+        sys.cpu.set_timer_interrupt(true);
+        r = sys.step();
+        CHECK(r.interrupt);
+        CHECK_EQ(r.trap_cause, exception::M_TIMER_INTERRUPT);
+        CHECK_EQ(sys.cpu.csrs.get_privilege(), PrivilegeLevel::MACHINE);
+        CHECK_EQ(sys.cpu.pc, 0x300u);
+        sys.cpu.set_timer_interrupt(false);
+
+        sys.run(2); // M handler -> mret back to S at 0x200
+        CHECK_EQ(sys.cpu.csrs.get_privilege(), PrivilegeLevel::SUPERVISOR);
+        CHECK_EQ(sys.cpu.pc, 0x200u);
+        CHECK_EQ(sys.cpu.regs.read(2), 99u);
+
+        sys.run(4); // S handler -> sret back to U at 0x104
+        CHECK_EQ(sys.cpu.csrs.get_privilege(), PrivilegeLevel::USER);
+        CHECK_EQ(sys.cpu.pc, 0x104u);
+        sys.step(); // addi x1, x0, 77
+        CHECK_EQ(sys.cpu.regs.read(1), 77u);
+        PASS();
+    }
+    {
+        TEST("Zcmp/Zcmt edge cases: CM.POPRETZ fault, CM.MVA01S same reg, odd JVT entry");
+        auto sys = make_sys(4096);
+        // CM.POPRETZ mid-sequence fault: sp at 4096-16 with rlist=5 (base 16),
+        // wait: place sp so one load is out-of-bounds (sp = 4096, addr = 4096+16-4 = 4108 OOB)
+        sys.cpu.regs.write(2, 4096u);
+        sys.cpu.regs.write(10, 0x12345678u); // a0 must NOT be zeroed on fault
+        sys.cpu.csrs.write(zicsr::csr_addr::MTVEC, 0x300u);
+        sys.cpu.pc = 0x40;
+        auto r = sys.cpu.step(sys.memory, zcmp::encode::cm_popretz(5, 0));
+        CHECK(r.trap);
+        CHECK_EQ(r.trap_cause, exception::LOAD_ACCESS_FAULT);
+        CHECK_EQ(sys.cpu.regs.read(10), 0x12345678u); // a0 untouched
+        CHECK_EQ(sys.cpu.regs.read(2), 4096u);        // sp untouched
+        CHECK_EQ(sys.cpu.pc, 0x300u);
+
+        // CM.MVA01S with r1s' == r2s' (legal): copies s2 (x18) into both a0 and a1
+        sys.cpu.regs.write(18, 0xCAFE1234u);
+        sys.cpu.pc = 0x40;
+        CHECK(!sys.cpu.step(sys.memory, zcmp::encode::cm_mva01s(2, 2)).trap);
+        CHECK_EQ(sys.cpu.regs.read(10), 0xCAFE1234u);
+        CHECK_EQ(sys.cpu.regs.read(11), 0xCAFE1234u);
+
+        // Zcmt with non-zero JVT base and odd table entries: bit 0 cleared, CM.JT preserves ra
+        sys.cpu.csrs.write(zicsr::csr_addr::JVT, 0x400u);
+        sys.memory.write32(0x400u + 5u * 4u, 0x805u);   // odd target for cm.jt 5
+        sys.memory.write32(0x400u + 40u * 4u, 0x907u);  // odd target for cm.jalt 40
+        sys.cpu.regs.write(1, 0xDEADBEEFu);
+        sys.cpu.pc = 0x50;
+        CHECK(!sys.cpu.step(sys.memory, zcmt::encode::cm_jt(5)).trap);
+        CHECK_EQ(sys.cpu.pc, 0x804u);
+        CHECK_EQ(sys.cpu.regs.read(1), 0xDEADBEEFu);    // ra unchanged by cm.jt
+        sys.cpu.pc = 0x60;
+        CHECK(!sys.cpu.step(sys.memory, zcmt::encode::cm_jalt(40)).trap);
+        CHECK_EQ(sys.cpu.pc, 0x906u);
+        CHECK_EQ(sys.cpu.regs.read(1), 0x62u);          // ra = pc + 2
+        PASS();
+    }
+}
+
 int main() {
     printf("RISC-V reference model test suite\n");
     printf("==================================\n");
@@ -4057,6 +5303,13 @@ int main() {
     test_opgen_coverage();
     test_opgen_masks();
     test_illegal_opcodes();
+    test_rv32i_semantics();
+    test_rv32m_semantics();
+    test_rv32a_semantics();
+    test_rv32c_semantics();
+    test_bitmanip_semantics();
+    test_softfloat_matrix();
+    test_priv_csr_zc_edge_cases();
 
     printf("==================================\n");
     printf("%d tests, %d failures\n", g_tests, g_failures);

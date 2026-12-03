@@ -79,9 +79,10 @@ struct CPUConfig {
     bool enable_zcb = true;           // Additional compressed (requires C)
     bool enable_zcmp = true;          // Compressed prologue/epilogue (requires C)
     bool enable_zcmt = true;          // Compressed table jump + jvt CSR (requires C)
-    bool enable_s_mode = false;       // Supervisor mode
+    bool enable_s_mode = false;       // Supervisor mode (implies U mode)
     bool enable_u_mode = false;       // User mode
     bool allow_misaligned_data = false; // false: misaligned data accesses trap
+    uint8_t fs_reset = 1;             // Initial mstatus.FS when F enabled (0=Off,1=Init,2=Clean,3=Dirty)
     uint32_t reset_vector = 0;        // Initial PC value
     uint32_t mtvec_reset = 0;         // Initial trap vector
 };
@@ -193,17 +194,24 @@ public:
         fregs = rv32f::FRegFile();
         reservation.clear();
         
+        // Enforce architectural extension prerequisites:
+        //   - S-mode requires U-mode (priv spec §1.2)
+        //   - Zcmt requires C (Zca) and Zicsr
+        bool eff_u = effective_u_mode();
+        bool eff_zcmt = effective_zcmt();
+
         // Configure the CSR file first, then (re-)initialize it so the
-        // hardwired fields reflect the configuration.  Note: the S/U-mode
-        // flags must be set before set_f_extension(), because the latter
-        // re-legalizes mstatus using the mode-dependent legal mask.
+        // legal masks and reset values reflect the configuration.
         csrs.set_s_mode(config.enable_s_mode);
-        csrs.set_u_mode(config.enable_u_mode);
+        csrs.set_u_mode(eff_u);
+        csrs.set_fs_reset(config.fs_reset);
         csrs.set_f_extension(config.enable_f_extension);
-        csrs.set_zcmt(config.enable_zcmt);
+        csrs.set_zcmt(eff_zcmt);
         csrs.set_mepc_mask(config.enable_c_extension ? ~1u : ~3u);
         csrs.reset();
-        csrs.write(zicsr::csr_addr::MTVEC, config.mtvec_reset);
+        // Use set() with legalization so reset does not fire write_callback.
+        csrs.set(zicsr::csr_addr::MTVEC,
+                 zicsr::CSRFile::legalize_tvec(config.mtvec_reset));
 
         sync_executor_config();
 
@@ -214,7 +222,7 @@ public:
         if (config.enable_f_extension) misa |= (1u << 5);   // F
         if (config.enable_m_extension) misa |= (1u << 12);  // M
         if (config.enable_s_mode)      misa |= (1u << 18);  // S
-        if (config.enable_u_mode)      misa |= (1u << 20);  // U
+        if (eff_u)                     misa |= (1u << 20);  // U
         csrs.set_misa(misa);
     }
     
@@ -233,7 +241,8 @@ public:
     }
 
     void set_supervisor_external_interrupt(bool level) {
-        set_mip_bit(zicsr::CSRFile::MI_SEI, level);
+        // Architecturally ORed with the software-writable mip.SEIP bit.
+        csrs.set_ext_seip(level);
     }
     void set_supervisor_timer_interrupt(bool level) {
         set_mip_bit(zicsr::CSRFile::MI_STI, level);
@@ -250,6 +259,17 @@ public:
     CPUExecResult step(Bus& bus) {
         CPUExecResult result;
         if (begin_step(result)) return result;   // interrupt taken
+
+        // Check instruction address alignment before fetching (IALIGN=16
+        // with C, IALIGN=32 without C).
+        uint32_t ialign_mask = config.enable_c_extension ? 1u : 3u;
+        if ((pc & ialign_mask) != 0u) {
+            result.mnemonic = "ILLEGAL";
+            take_exception(result, exception::INSTR_ADDR_MISALIGNED, pc,
+                           "Instruction address misaligned");
+            finish_step(result);
+            return result;
+        }
 
         // --------------------------------------------------------------
         // Fetch (16-bit granular so that a compressed instruction in
@@ -366,7 +386,7 @@ public:
                 auto d = zcmp_decoder.decode(c_instr);
                 if (d.type != zcmp::InstrType::ILLEGAL) return d.mnemonic();
             }
-            if (config.enable_zcmt) {
+            if (effective_zcmt()) {
                 auto d = zcmt_decoder.decode(c_instr);
                 if (d.type != zcmt::InstrType::ILLEGAL) return d.mnemonic();
             }
@@ -450,8 +470,13 @@ private:
     // Decode & execute an already-fetched instruction, then finish the step.
     // ========================================================================
 
+    bool effective_u_mode() const { return config.enable_u_mode || config.enable_s_mode; }
+    bool effective_zcmt()   const { return config.enable_c_extension && config.enable_zicsr && config.enable_zcmt; }
+
     void execute_fetched(uint32_t instr, bool is_32bit, Bus& bus,
                          CPUExecResult& result) {
+        bool wrote_mcycle = false;
+        bool wrote_minstret = false;
         if (!is_32bit) {
             result.instr_size = 2;
             if (!config.enable_c_extension) {
@@ -463,10 +488,10 @@ private:
             }
             execute_compressed(static_cast<uint16_t>(instr), bus, result);
         } else {
-            execute_32bit(instr, bus, result);
+            execute_32bit(instr, bus, result, wrote_mcycle, wrote_minstret);
         }
 
-        finish_step(result);
+        finish_step(result, wrote_mcycle, wrote_minstret);
     }
 
     // ========================================================================
@@ -496,11 +521,19 @@ private:
             fc_decoder.is_compressed_float(c_instr)) {
             auto decoded = fc_decoder.decode(c_instr);
             result.mnemonic = decoded.mnemonic();
-            auto exec = fc_executor.execute(decoded, regs, fregs, bus);
             result.next_pc = pc + 2;
+            if (!csrs.is_fp_enabled()) {
+                take_exception(result, exception::ILLEGAL_INSTRUCTION, c_instr,
+                               "FP instruction with mstatus.FS == 0");
+                return;
+            }
+            auto exec = fc_executor.execute(decoded, regs, fregs, bus);
             if (!exec.valid) {
                 take_exception(result, exec.trap_cause, exec.trap_value,
                                exec.error);
+            } else if (exec.memory_read) {
+                // C.FLW / C.FLWSP modified FP register state -> FS = Dirty
+                csrs.mark_fs_dirty();
             }
             return;
         }
@@ -536,7 +569,7 @@ private:
                 return;
             }
         }
-        if (config.enable_zcmt) {
+        if (effective_zcmt()) {
             auto decoded = zcmt_decoder.decode(c_instr);
             if (decoded.type != zcmt::InstrType::ILLEGAL) {
                 result.mnemonic = decoded.mnemonic();
@@ -571,7 +604,8 @@ private:
     // disabled extensions simply fall through and end up ILLEGAL.
     // ========================================================================
     
-    void execute_32bit(uint32_t instr, Bus& bus, CPUExecResult& result) {
+    void execute_32bit(uint32_t instr, Bus& bus, CPUExecResult& result,
+                       bool& wrote_mcycle, bool& wrote_minstret) {
         result.next_pc = pc + 4;
         
         // Zifencei (FENCE.I)
@@ -590,6 +624,7 @@ private:
         // Zicsr (CSRRW/CSRRS/CSRRC and immediate forms)
         if (config.enable_zicsr && csr_decoder.is_csr_instruction(instr)) {
             auto decoded = csr_decoder.decode(instr);
+            result.mnemonic = decoded.mnemonic();
             // SATP access from S mode is illegal when TVM=1.
             if (decoded.csr == zicsr::csr_addr::SATP &&
                 config.enable_s_mode &&
@@ -599,11 +634,18 @@ private:
                                "SATP access blocked by TVM");
                 return;
             }
-            result.mnemonic = decoded.mnemonic();
             auto exec = csr_executor.execute(decoded, regs, csrs);
             if (!exec.valid) {
                 take_exception(result, exec.exception_cause, exec.trap_value,
                                exec.error);
+            } else if (exec.csr_written) {
+                if (decoded.csr == zicsr::csr_addr::MCYCLE ||
+                    decoded.csr == zicsr::csr_addr::MCYCLEH) {
+                    wrote_mcycle = true;
+                } else if (decoded.csr == zicsr::csr_addr::MINSTRET ||
+                           decoded.csr == zicsr::csr_addr::MINSTRETH) {
+                    wrote_minstret = true;
+                }
             }
             return;
         }
@@ -636,17 +678,26 @@ private:
         if (config.enable_f_extension && f_decoder.is_f_instruction(instr)) {
             auto decoded = f_decoder.decode(instr);
             result.mnemonic = decoded.mnemonic();
+            if (decoded.type != rv32f::InstrType::ILLEGAL && !csrs.is_fp_enabled()) {
+                take_exception(result, exception::ILLEGAL_INSTRUCTION, instr,
+                               "FP instruction with mstatus.FS == 0");
+                return;
+            }
             
             // fcsr in the CSR file is the single source of truth: build the
-            // executor's view before, write back after.
+            // executor's view before, write back after on success.
             rv32f::FCSR fcsr;
             fcsr.write(csrs.get(zicsr::csr_addr::FCSR));
             auto exec = f_executor.execute(decoded, regs, fregs, bus, fcsr);
-            csrs.set(zicsr::csr_addr::FCSR, fcsr.read() & 0xFF);
             
             if (!exec.valid) {
                 take_exception(result, exec.trap_cause, exec.trap_value,
                                exec.error);
+            } else {
+                csrs.set(zicsr::csr_addr::FCSR, fcsr.read() & 0xFF);
+                if (exec.wrote_float_reg || exec.flags.to_bits() != 0) {
+                    csrs.mark_fs_dirty();
+                }
             }
             return;
         }
@@ -828,7 +879,7 @@ private:
         mstatus |= (mpp << 11);
         csrs.set(zicsr::csr_addr::MSTATUS, mstatus);
         csrs.set_privilege(PrivilegeLevel::MACHINE);
-        csrs.write(zicsr::csr_addr::MEPC, trap_pc);
+        csrs.set(zicsr::csr_addr::MEPC, trap_pc & csrs.get_mepc_mask());
         csrs.set(zicsr::csr_addr::MCAUSE, cause);
         csrs.set(zicsr::csr_addr::MTVAL, tval);
     }
@@ -845,7 +896,7 @@ private:
         mstatus |= (spp << 8);
         csrs.set(zicsr::csr_addr::MSTATUS, mstatus);
         csrs.set_privilege(PrivilegeLevel::SUPERVISOR);
-        csrs.write(zicsr::csr_addr::SEPC, trap_pc);
+        csrs.set(zicsr::csr_addr::SEPC, trap_pc & csrs.get_mepc_mask());
         csrs.set(zicsr::csr_addr::SCAUSE, cause);
         csrs.set(zicsr::csr_addr::STVAL, tval);
     }
@@ -940,9 +991,7 @@ private:
     }
 
     void set_mip_bit(uint32_t bit, bool level) {
-        uint32_t mip = csrs.get(zicsr::csr_addr::MIP);
-        if (level) mip |= bit; else mip &= ~bit;
-        csrs.set(zicsr::csr_addr::MIP, mip);
+        csrs.set_mip_hw_bit(bit, level);
     }
     
     // ========================================================================
@@ -967,12 +1016,17 @@ private:
         csrs.set(zicsr::csr_addr::MINSTRETH, static_cast<uint32_t>(instret >> 32));
     }
     
-    void finish_step(CPUExecResult& result) {
+    void finish_step(CPUExecResult& result,
+                     bool wrote_mcycle = false,
+                     bool wrote_minstret = false) {
         pc = result.next_pc;
-        bump_cycle();
-        // Instructions that trap do not retire; minstret counts only
-        // retired instructions.
-        if (!result.trap) {
+        if (!wrote_mcycle) {
+            bump_cycle();
+        }
+        // Instructions that trap do not retire; an instruction that
+        // explicitly writes minstret/minstreth must not also increment it
+        // (priv spec v1.12 §3.3.1).
+        if (!result.trap && !wrote_minstret) {
             bump_instret();
         }
     }

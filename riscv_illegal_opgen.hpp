@@ -270,9 +270,17 @@ inline uint32_t gen_bad_fp_funct7(RNG& rng) {
 }
 
 // rm = 101/110 are statically reserved on every rm-using instruction
+// (both OP-FP and R4-type FMA families).
 inline uint32_t gen_bad_fp_rm(RNG& rng) {
-    static const uint32_t f7[] = {0b0000000, 0b0001000, 0b0101100,
-                                  0b1100000, 0b1101000};  // fadd/fmul/fsqrt/fcvt slots
+    if (rng.chance(0.35)) {
+        static const uint32_t fma_ops[] = {0b1000011, 0b1000111, 0b1001011, 0b1001111};
+        return ((rng.reg() & 0x1F) << 27) | (0b00u << 25) |
+               ((rng.reg() & 0x1F) << 20) | ((rng.reg() & 0x1F) << 15) |
+               (rng.range(5, 6) << 12) | ((rng.reg() & 0x1F) << 7) |
+               rng.choice(fma_ops);
+    }
+    static const uint32_t f7[] = {0b0000000, 0b0000100, 0b0001000, 0b0001100,
+                                  0b0101100, 0b1100000, 0b1101000};
     return enc_r(rng.choice(f7), rng.reg(), rng.reg(),
                  rng.range(5, 6), rng.reg(), 0b1010011);
 }
@@ -634,7 +642,9 @@ public:
     uint32_t generate_random(const ClassInfo*& out) {
         size_t n;
         const ClassInfo* table = classes(n);
-        uint64_t m = enabled_ ? enabled_ : groups::ALL;
+        uint64_t valid_mask = (n >= 64) ? ~0ull : ((1ull << n) - 1);
+        uint64_t m = enabled_ & valid_mask;
+        if (m == 0) m = valid_mask;
         for (;;) {
             size_t idx = rng_.range(0, n - 1);
             if ((m >> idx) & 1ull) {

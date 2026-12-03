@@ -27,13 +27,15 @@ are optional (`CPUConfig::enable_s_mode` / `enable_u_mode`).
 - **Read/write suppression.** Per the spec, `CSRRW(I)` with `rd = x0`
   performs no CSR read, and `CSRRS/C(I)` with `rs1`/`uimm = 0`
   performs no CSR write — permissions are checked accordingly.
-- **Backdoors.** `CSRFile::set()`/`get()` bypass legalization and
-  aliasing and are meant for initialization and state load/save;
+- **Backdoors.** `CSRFile::set()` bypasses legalization and write
+  callbacks (meant for initialization and state load/save); `get()`
+  bypasses read callbacks while still resolving architectural aliases
+  (`sstatus`/`sie`/`sip`/`fflags`/`frm`/`cycle`/`time`/`instret` and
+  external `SEIP`), so state inspection never sees stale zeros.
   `read()`/`write()` are the architectural paths used by CSR
   instructions. Optional read/write callbacks observe (reads may
-  override) the *backing* register — aliases are resolved first, so
-  `fflags`/`frm` invoke the callback with `fcsr`, `cycle` with
-  `mcycle`, etc.
+  override) architectural CSR accesses — reset and trap-entry CSR
+  updates do not fire `write_callback`.
 
 ## CSR map
 
@@ -49,11 +51,13 @@ condition beyond the default.
 | 0x002 | `frm` | URW | Dynamic FP rounding mode (bits [7:5] of `fcsr`). Alias into `fcsr`. |
 | 0x003 | `fcsr` | URW | FP control/status: `frm` ∥ `fflags`. Single storage cell backs all three addresses. |
 
-All three exist only when the F extension is enabled. Writes are
-masked to the implemented bits (`fflags`: 0x1F, `frm`: 0x7,
-`fcsr`: 0xFF). The F executor reads `fcsr` before and writes it back
-after every FP instruction, so accrued flags and rounding mode are
-architecturally visible.
+All three exist only when the F extension is enabled. Accessing any of
+them when `mstatus.FS == 00` (Off) raises an *illegal-instruction*
+exception; writing any of them sets `mstatus.FS = 11` (Dirty) and
+`mstatus.SD = 1`. Writes are masked to the implemented bits (`fflags`:
+0x1F, `frm`: 0x7, `fcsr`: 0xFF). The F executor reads `fcsr` before and
+writes it back after every fault-free FP instruction, so accrued flags
+and rounding mode are architecturally visible.
 
 ### User jump-table CSR (Zcmt extension)
 
@@ -61,8 +65,9 @@ architecturally visible.
 |---|---|---|---|
 | 0x017 | `jvt` | URW | Jump vector table base for the Zcmt table jumps (`cm.jt`/`cm.jalt`). WARL: writes are legalized to `value & ~0x3F` (base kept 64-byte aligned, mode hardwired to 0). |
 
-`jvt` exists only when the Zcmt extension is enabled
-(`CPUConfig::enable_zcmt`); it resets to 0.
+`jvt` exists only when the Zcmt extension and its prerequisites (C and
+Zicsr) are enabled (`CPUConfig::enable_zcmt`, `enable_c_extension`,
+`enable_zicsr`); it resets to 0.
 
 ### User counter shadows (read-only)
 
@@ -94,11 +99,11 @@ exception. M-mode reads are always allowed.
 |---|---|---|
 | 0x300 | `mstatus` | Global machine status (field details below) |
 | 0x301 | `misa` | ISA description; WARL — writes are ignored. Set by the CPU at `reset()` from the enabled extensions (MXL=1, I, plus A/C/F/M/S/U bits as configured) |
-| 0x302 | `medeleg` | Exception delegation to S-mode. Exists when S or U mode is enabled. Bit 11 (ecall-from-M) is read-only zero: M-mode traps can never be delegated |
-| 0x303 | `mideleg` | Interrupt delegation to S-mode. Same existence rule; only the six standard interrupt bits (SSIP/MSIP/STIP/MTIP/SEIP/MEIP) are writable |
-| 0x304 | `mie` | Interrupt enables; writes masked to the six standard bits |
+| 0x302 | `medeleg` | Exception delegation to S-mode. Exists when S-mode is enabled. Bit 11 (ecall-from-M) is read-only zero: M-mode traps can never be delegated |
+| 0x303 | `mideleg` | Interrupt delegation to S-mode. Exists when S-mode is enabled; per priv spec v1.12 §3.1.8, machine-level interrupt bits (MSIP/MTIP/MEIP) are read-only zero — only S-mode interrupt bits (SSIP/STIP/SEIP) are writable |
+| 0x304 | `mie` | Interrupt enables; writes masked to the implemented interrupt bits (M bits only without S-mode; M+S bits with S-mode) |
 | 0x305 | `mtvec` | M-mode trap vector. BASE in bits [31:2]; MODE in [1:0]: 0=Direct, 1=Vectored — reserved modes (2, 3) are legalized to Direct (WARL) |
-| 0x306 | `mcounteren` | Enables `cycle`/`time`/`instret` reads from S and U (U-mode reads additionally need the `scounteren` bit when S-mode exists; without S-mode `mcounteren` alone gates U). Reset 0 = blocked |
+| 0x306 | `mcounteren` | Enables `cycle`/`time`/`instret` reads from S and U (bits [2:0] writable; bits [31:3] hardwired 0 per priv spec v1.12 §3.1.11). Reset 0 = blocked |
 | 0x310 | `mstatush` | WARL all-zero (little-endian hart) |
 | 0x30A | `menvcfg` | WARL all-zero (no environment-config features) |
 | 0x31A | `menvcfgh` | WARL all-zero |
@@ -111,14 +116,14 @@ exception. M-mode reads are always allowed.
 | 0x341 | `mepc` | Exception PC. Writes are masked: `~1` with the C extension (IALIGN=16), `~3` without (WARL) |
 | 0x342 | `mcause` | Trap cause: Interrupt bit [31] + exception code in [30:0] |
 | 0x343 | `mtval` | Trap-specific value (precise; see below) |
-| 0x344 | `mip` | Interrupt pending. MSIP is always software-writable; SSIP/STIP/SEIP are also software-writable when S-mode exists. The CPU's level-sensitive interrupt input lines drive the same bits via the `set()` backdoor (both options are spec-sanctioned). MTIP/MEIP are read-only (platform-driven) |
+| 0x344 | `mip` | Interrupt pending. Per priv spec v1.12 §3.1.9, MSIP/MTIP/MEIP are read-only in `mip` (driven via the CPU's level-sensitive interrupt lines); SSIP/STIP/SEIP are M-writable when S-mode exists. `mip.SEIP` reads return the logical OR of the external `SEIP` pin and the software-writable bit |
 
 ### Machine counters
 
 | Address | Name | Description |
 |---|---|---|
-| 0xB00/0xB80 | `mcycle`/`mcycleh` | 64-bit cycle counter; incremented once per step, including trapped instructions and interrupt deliveries |
-| 0xB02/0xB82 | `minstret`/`minstreth` | 64-bit retired-instruction counter; not incremented for trapped instructions or interrupt deliveries |
+| 0xB00/0xB80 | `mcycle`/`mcycleh` | 64-bit cycle counter; incremented once per step (including trapped instructions and interrupts), except when explicitly written by a CSR instruction |
+| 0xB02/0xB82 | `minstret`/`minstreth` | 64-bit retired-instruction counter; not incremented for trapped instructions, interrupt deliveries, or instructions that explicitly write `minstret`/`minstreth` (priv spec v1.12 §3.3.1) |
 
 ### Supervisor CSRs (exist when S-mode is enabled)
 
@@ -127,7 +132,8 @@ exception. M-mode reads are always allowed.
 | 0x100 | `sstatus` | Restricted view of `mstatus` (details below) |
 | 0x104 | `sie` | `mie` restricted to the bits delegated in `mideleg` |
 | 0x105 | `stvec` | S-mode trap vector; same WARL mode legalization as `mtvec` |
-| 0x106 | `scounteren` | Enables counter reads from U-mode |
+| 0x106 | `scounteren` | Enables counter reads from U-mode (bits [2:0] writable; bits [31:3] hardwired 0) |
+| 0x10A | `senvcfg` | WARL all-zero (priv spec v1.12 mandatory S-mode environment config) |
 | 0x140 | `sscratch` | Scratch register for S-mode trap handlers |
 | 0x141 | `sepc` | S-mode exception PC; same IALIGN write mask as `mepc` |
 | 0x142 | `scause` | S-mode trap cause |
@@ -145,22 +151,23 @@ exception. M-mode reads are always allowed.
 | 7 | MPIE | MIE saved on M-trap entry |
 | 8 | SPP | Privilege before S-trap (0=U, 1=S) |
 | 12:11 | MPP | Privilege before M-trap. WARL: encoding 2 legalizes to M; U/S legalize to M when the mode is not implemented |
-| 14:13 | FS | **Hardwired to Dirty (11)** when F is enabled; `SD` mirrors it (a legal WARL choice — the model does not track FP context state) |
-| 17 | MPRV | Modify privilege for loads/stores; exists with U-mode, cleared by MRET/SRET when the new mode is less privileged than M |
-| 18 | SUM | Permit S-mode access to U-mode pages (exists with S and U) |
-| 19 | MXR | Make executable readable (exists with U) |
-| 20 | TVM | Trap S-mode `satp` accesses and `SFENCE.VMA` (exists with S) |
-| 21 | TW | Timeout wait: trap WFI in S/U (writable when S and U are both enabled; WARL zero otherwise) |
-| 22 | TSR | Trap SRET executed in S-mode (exists with S) |
-| 31 | SD | Read-only summary: set because FS=Dirty with F |
+| 14:13 | FS | Writable (`00`=Off, `01`=Initial, `10`=Clean, `11`=Dirty) when F is enabled (resets to `CPUConfig::fs_reset`, default Initial). When Off, FP instructions and `fcsr`/`frm`/`fflags` accesses trap as illegal; modifying FP registers or `fcsr` transitions FS to Dirty |
+| 17 | MPRV | Modify privilege for loads/stores; exists with U-mode (or S-mode), cleared by MRET/SRET when the new mode is less privileged than M |
+| 18 | SUM | Permit S-mode access to U-mode pages (exists with S-mode) |
+| 19 | MXR | Make executable readable (exists with S-mode; RO-0 without S-mode) |
+| 20 | TVM | Trap S-mode `satp` accesses and `SFENCE.VMA` (exists with S-mode) |
+| 21 | TW | Timeout wait: trap WFI in less-privileged modes (exists with U-mode or S-mode; RO-0 in M-only) |
+| 22 | TSR | Trap SRET executed in S-mode (exists with S-mode) |
+| 31 | SD | Read-only summary: `1` iff `FS == 11` (Dirty) |
 
 Fields that require a mode/feature not configured are WARL zero and
 ignore writes.
 
 ## `sstatus`, `sie`, `sip` subset rules
 
-- `sstatus` reads expose SIE, SPIE, SPP, SUM, MXR plus the hardwired
-  FS/SD; writes through `sstatus` affect only SIE, SPIE, SPP, SUM, MXR.
+- `sstatus` reads expose SIE, SPIE, SPP, SUM, MXR, FS and SD; writes
+  through `sstatus` affect SIE, SPIE, SPP, SUM, MXR and FS (recomputing
+  SD).
 - `sie`/`sip` read and write `mie`/`mip` masked by `mideleg`: only
   delegated interrupt bits are visible/modifiable from S-mode.
   `sip` writes are additionally limited to the SSIP bit.

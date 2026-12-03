@@ -149,13 +149,13 @@ public:
             
             case InstrType::MULH: {
                 int64_t product = static_cast<int64_t>(rs1_signed) * static_cast<int64_t>(rs2_signed);
-                result.result = static_cast<uint32_t>(product >> 32);
+                result.result = static_cast<uint32_t>(static_cast<uint64_t>(product) >> 32);
                 break;
             }
             
             case InstrType::MULHSU: {
-                int64_t product = static_cast<int64_t>(rs1_signed) * static_cast<uint64_t>(rs2_val);
-                result.result = static_cast<uint32_t>(product >> 32);
+                int64_t product = static_cast<int64_t>(rs1_signed) * static_cast<int64_t>(rs2_val);
+                result.result = static_cast<uint32_t>(static_cast<uint64_t>(product) >> 32);
                 break;
             }
             
